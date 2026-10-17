@@ -19,6 +19,7 @@ from .database import get_db
 from .models import Folder, File, FilePart, TransferJob
 from .settings_manager import load_settings, save_settings
 from . import telegram_utils as tu
+from .bin_service import require_active_folder, move_to_bin
 
 logger = logging.getLogger("drive_routes")
 drive_router = APIRouter(prefix="/api/drive", tags=["drive"])
@@ -398,7 +399,9 @@ def export_backup_data(db: Session = Depends(get_db)):
                 "id": f.id,
                 "name": f.name,
                 "parent_id": f.parent_id,
-                "created_at": f.created_at.isoformat() if f.created_at else None
+                "created_at": f.created_at.isoformat() if f.created_at else None,
+                "trashed_at": f.trashed_at.isoformat() if f.trashed_at else None,
+                "trash_batch_id": f.trash_batch_id
             }
             for f in folders
         ],
@@ -408,7 +411,9 @@ def export_backup_data(db: Session = Depends(get_db)):
                 "folder_id": f.folder_id,
                 "filename": f.filename,
                 "file_size": f.file_size,
-                "created_at": f.created_at.isoformat() if f.created_at else None
+                "created_at": f.created_at.isoformat() if f.created_at else None,
+                "trashed_at": f.trashed_at.isoformat() if f.trashed_at else None,
+                "trash_batch_id": f.trash_batch_id
             }
             for f in files
         ],
@@ -432,7 +437,7 @@ def export_backup_data(db: Session = Depends(get_db)):
 
     backup_content = {
         "app": "unlim-clout",
-        "version": "1.0",
+        "version": "1.1",
         "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
         "credentials": {
             "bot_token": bot_token,
@@ -492,6 +497,21 @@ async def import_backup_data(
     files_raw = db_data.get("files", [])
     file_parts_raw = db_data.get("file_parts", [])
 
+    # Parse new Bin metadata before any destructive write. Old backups stay active.
+    trash_metadata = {}
+    try:
+        for kind, rows in (("folder", folders_raw), ("file", files_raw)):
+            for row in rows:
+                timestamp, batch = row.get("trashed_at"), row.get("trash_batch_id")
+                if bool(timestamp) != bool(batch) or (batch and not isinstance(batch, str)):
+                    raise ValueError("Incomplete Bin metadata")
+                parsed = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if timestamp else None
+                if parsed and parsed.tzinfo:
+                    parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+                trash_metadata[(kind, row["id"])] = (parsed, batch)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise HTTPException(400, "Invalid Bin metadata in backup. No data was changed.") from exc
+
     # User policy: Overwrite all previous data with new imported data
     try:
         # Atomic clear of current database tables in child-to-parent order
@@ -512,6 +532,8 @@ async def import_backup_data(
             new_folder = Folder(
                 id=f["id"],
                 name=f["name"],
+                trashed_at=trash_metadata[("folder", f["id"])][0],
+                trash_batch_id=trash_metadata[("folder", f["id"])][1],
                 parent_id=f.get("parent_id"),
                 created_at=created_at or datetime.datetime.utcnow()
             )
@@ -530,6 +552,8 @@ async def import_backup_data(
                 id=fl["id"],
                 folder_id=fl.get("folder_id"),
                 filename=fl["filename"],
+                trashed_at=trash_metadata[("file", fl["id"])][0],
+                trash_batch_id=trash_metadata[("file", fl["id"])][1],
                 file_size=fl.get("file_size", 0),
                 created_at=created_at or datetime.datetime.utcnow()
             )
@@ -858,20 +882,18 @@ async def _poll_upload_job(job_id: str, db_factory):
                 job.total_parts = info.get("total_parts", job.total_parts)
 
                 if status == "completed":
+                    require_active_folder(db, job.destination_folder_id)
                     message_ids = info.get("message_ids", [])
                     clean_filename = job.source_name
 
-                    # If an existing file with the same name exists, delete its parts and record to prevent duplicates
+                    # Preserve the previous version in Bin on replacement.
                     if job.destination_folder_id is None:
-                        existing_file = db.query(File).filter(File.filename == clean_filename, File.folder_id.is_(None)).first()
+                        existing_file = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id.is_(None)).first()
                     else:
-                        existing_file = db.query(File).filter(File.filename == clean_filename, File.folder_id == job.destination_folder_id).first()
+                        existing_file = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id == job.destination_folder_id).first()
                     
                     if existing_file:
-                        for p in existing_file.parts:
-                            db.delete(p)
-                        db.delete(existing_file)
-                        db.commit()
+                        move_to_bin(db, "file", existing_file.id)
 
                     # Create the File in database
                     new_file = File(
@@ -929,12 +951,13 @@ async def _poll_upload_folder_job(job_id: str, db_factory):
                 job.total_parts = info.get("total_files", job.total_parts)
 
                 if status == "completed":
+                    require_active_folder(db, job.destination_folder_id)
                     manifest = info.get("manifest", [])
                     root_name = job.source_name or info.get("folder_name", "Imported Folder")
                     dest_parent_id = job.destination_folder_id
 
                     # Create or find root destination folder
-                    root_folder = db.query(Folder).filter(
+                    root_folder = db.query(Folder).filter(Folder.trashed_at.is_(None),
                         Folder.name == root_name,
                         Folder.parent_id == dest_parent_id
                     ).first()
@@ -964,7 +987,7 @@ async def _poll_upload_folder_job(job_id: str, db_factory):
                             if accum in folder_cache:
                                 cur_parent = folder_cache[accum]
                             else:
-                                existing = db.query(Folder).filter(
+                                existing = db.query(Folder).filter(Folder.trashed_at.is_(None),
                                     Folder.name == part,
                                     Folder.parent_id == cur_parent
                                 ).first()
@@ -990,15 +1013,12 @@ async def _poll_upload_folder_job(job_id: str, db_factory):
                         target_fid = resolve_folder_id(dir_path)
 
                         # Check for existing duplicate file in same folder
-                        existing_file = db.query(File).filter(
+                        existing_file = db.query(File).filter(File.trashed_at.is_(None),
                             File.filename == fname,
                             File.folder_id == target_fid
                         ).first()
                         if existing_file:
-                            for p in existing_file.parts:
-                                db.delete(p)
-                            db.delete(existing_file)
-                            db.commit()
+                            move_to_bin(db, "file", existing_file.id)
 
                         new_file = File(
                             filename=fname,
@@ -1074,6 +1094,7 @@ async def import_from_drive(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
+    require_active_folder(db, req.destination_folder_id)
     settings = load_settings()
     if not settings.get("drive_enabled", False):
         raise HTTPException(status_code=400, detail="Drive integration is disabled")
@@ -1149,6 +1170,7 @@ async def import_folder_from_drive(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
+    require_active_folder(db, req.destination_folder_id)
     settings = load_settings()
     if not settings.get("drive_enabled", False):
         raise HTTPException(status_code=400, detail="Drive integration is disabled")
@@ -1226,7 +1248,7 @@ async def export_to_drive(
     if not settings.get("drive_enabled", False):
         raise HTTPException(status_code=400, detail="Drive integration is disabled")
 
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
 

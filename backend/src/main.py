@@ -29,10 +29,11 @@ from .telegram_utils import init_client
 from . import telegram_utils as tu
 from .telegram_utils import upload_file_to_telegram, download_file_from_telegram, delete_messages_from_telegram
 from .drive_routes import drive_router, settings_router
+from . import bin_service as bin_service
 
 
 # Ensure temporary directory exists
-os.makedirs("/tmp", exist_ok=True)
+os.makedirs(tempfile.gettempdir(), exist_ok=True)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -202,7 +203,8 @@ class MoveItemRequest(BaseModel):
 
 @app.post("/api/folders", response_model=FolderResponse)
 def create_folder(folder: FolderCreate, db: Session = Depends(get_db)):
-    existing = db.query(Folder).filter(Folder.name == folder.name, Folder.parent_id == folder.parent_id).first()
+    bin_service.require_active_folder(db, folder.parent_id)
+    existing = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.name == folder.name, Folder.parent_id == folder.parent_id).first()
     if existing:
         raise HTTPException(status_code=400, detail="A folder with this name already exists here.")
     db_folder = Folder(name=folder.name, parent_id=folder.parent_id)
@@ -220,13 +222,14 @@ def get_storage_summary(db: Session = Depends(get_db)):
 
 @app.get("/api/all-folders", response_model=List[FolderResponse])
 def get_all_folders(db: Session = Depends(get_db)):
-    return db.query(Folder).all()
+    return db.query(Folder).filter(Folder.trashed_at.is_(None)).all()
 
 @app.get("/api/folders/{folder_id}", response_model=DirectoryContents)
 @app.get("/api/folders", response_model=DirectoryContents)
 def get_folder_contents(folder_id: Optional[int] = None, db: Session = Depends(get_db)):
-    folders = db.query(Folder).filter(Folder.parent_id == folder_id).all()
-    files = db.query(File).filter(File.folder_id == folder_id).all()
+    bin_service.require_active_folder(db, folder_id)
+    folders = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.parent_id == folder_id).all()
+    files = db.query(File).filter(File.trashed_at.is_(None), File.folder_id == folder_id).all()
     return {"folders": folders, "files": files}
 
 
@@ -239,13 +242,18 @@ async def upload_file(
     relative_path: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
-    upload_session_id = upload_id or uuid.uuid4().hex[:12]
+    bin_service.require_active_folder(db, folder_id)
+    upload_id = upload_id or uuid.uuid4().hex[:12]
+    upload_session_id = upload_id
     current_task = asyncio.current_task()
     if upload_id:
         if upload_id not in tu.active_uploads:
             tu.active_uploads[upload_id] = {}
+        tu.active_uploads[upload_id]["folder_id"] = folder_id
         tu.active_upload_tasks[upload_id] = current_task
         if tu.active_uploads[upload_id].get("cancelled"):
+            tu.active_uploads.pop(upload_id, None)
+            tu.active_upload_tasks.pop(upload_id, None)
             return JSONResponse(status_code=499, content={"detail": "Upload cancelled by client"})
 
     async def watch_disconnect():
@@ -277,9 +285,9 @@ async def upload_file(
             if not part: 
                 continue
             if current_parent_id is None:
-                existing_folder = db.query(Folder).filter(Folder.name == part, Folder.parent_id.is_(None)).first()
+                existing_folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.name == part, Folder.parent_id.is_(None)).first()
             else:
-                existing_folder = db.query(Folder).filter(Folder.name == part, Folder.parent_id == current_parent_id).first()
+                existing_folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.name == part, Folder.parent_id == current_parent_id).first()
             
             if existing_folder:
                 current_parent_id = existing_folder.id
@@ -290,15 +298,18 @@ async def upload_file(
                 db.refresh(new_folder)
                 current_parent_id = new_folder.id
         folder_id = current_parent_id
+        tu.active_uploads[upload_id]["folder_id"] = folder_id
 
     # Check uniqueness before uploading to save bandwidth
     if folder_id is None:
-        existing = db.query(File).filter(File.filename == clean_filename, File.folder_id.is_(None)).first()
+        existing = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id.is_(None)).first()
     else:
-        existing = db.query(File).filter(File.filename == clean_filename, File.folder_id == folder_id).first()
+        existing = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id == folder_id).first()
     if existing:
         if disconnect_watcher and not disconnect_watcher.done():
             disconnect_watcher.cancel()
+        tu.active_uploads.pop(upload_id, None)
+        tu.active_upload_tasks.pop(upload_id, None)
         raise HTTPException(status_code=400, detail="A file with this name already exists in this folder.")
         
     tmp_upload_dir = os.path.join(tempfile.gettempdir(), "unlim_clout_tmp", upload_session_id)
@@ -332,6 +343,9 @@ async def upload_file(
                     pass
             raise pyrogram.StopTransmission("Upload cancelled by client")
 
+        # Recheck after the remote await before attaching new data.
+        db.expire_all()
+        bin_service.require_active_folder(db, folder_id)
         # Save to DB
         db_file = File(
             filename=clean_filename,
@@ -444,7 +458,7 @@ def cleanup_download(path: str, dl_id: str):
 
 @app.post("/api/download/start/{file_id}")
 async def start_download(file_id: int, download_id: Optional[str] = None, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -465,6 +479,7 @@ async def start_download(file_id: int, download_id: Optional[str] = None, db: Se
         "total": db_file.file_size,
         "percent": 0,
         "filename": db_file.filename,
+        "file_id": db_file.id,
         "tmp_path": tmp_path,
         "cancelled": False,
         "error": None
@@ -546,7 +561,7 @@ def cancel_download(download_id: str):
 
 @app.get("/api/download/{file_id}")
 async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
@@ -561,6 +576,8 @@ async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Ses
     safe_name = f"legacy_{uuid.uuid4().hex}_{db_file.filename}"
     tmp_path = os.path.join(tmp_dir, safe_name)
     
+    legacy_id = f"legacy_{uuid.uuid4().hex}"
+    tu.active_downloads[legacy_id] = {"file_id": file_id, "status": "downloading"}
     try:
         await download_file_from_telegram(message_ids, tmp_path, total_size=db_file.file_size)
         
@@ -576,77 +593,37 @@ async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Ses
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        tu.active_downloads.pop(legacy_id, None)
 
 
 @app.delete("/api/files/{file_id}")
 async def delete_file(file_id: int, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
-    if not db_file:
-        raise HTTPException(status_code=404, detail="File not found")
-        
-    parts = db.query(FilePart).filter(FilePart.file_id == file_id).all()
-    message_ids = [p.telegram_message_id for p in parts]
-    
-    # Delete from telegram (best-effort)
-    if message_ids:
-        try:
-            await delete_messages_from_telegram(message_ids)
-        except Exception as e:
-            logger.warning(f"Error during telegram deletion for file {file_id}: {e}")
-        
-    # Cascade delete in DB
-    db.delete(db_file)
-    db.commit()
-    return {"status": "success"}
+    async with bin_service.bin_lock:
+        return bin_service.move_to_bin(db, "file", file_id)
 
-
-def get_all_subfolders_and_files(folder_id: int, db: Session):
-    folder_ids = [folder_id]
-    
-    queue = [folder_id]
-    while queue:
-        current_id = queue.pop(0)
-        children = db.query(Folder).filter(Folder.parent_id == current_id).all()
-        for child in children:
-            folder_ids.append(child.id)
-            queue.append(child.id)
-            
-    files = db.query(File).filter(File.folder_id.in_(folder_ids)).all()
-    file_ids = [f.id for f in files]
-    
-    return folder_ids, file_ids
 
 @app.delete("/api/folders/{folder_id}")
 async def delete_folder(folder_id: int, db: Session = Depends(get_db)):
-    db_folder = db.query(Folder).filter(Folder.id == folder_id).first()
-    if not db_folder:
-        raise HTTPException(status_code=404, detail="Folder not found")
-        
-    folder_ids, file_ids = get_all_subfolders_and_files(folder_id, db)
-    
-    # 1. Delete all associated files from Telegram (best-effort)
-    if file_ids:
-        parts = db.query(FilePart).filter(FilePart.file_id.in_(file_ids)).all()
-        message_ids = [p.telegram_message_id for p in parts]
-        if message_ids:
-            try:
-                await delete_messages_from_telegram(message_ids)
-            except Exception as e:
-                logger.warning(f"Error during telegram deletion for folder {folder_id}: {e}")
-            
-        # 2. Delete FileParts explicitly (since query.delete does not trigger ORM cascades in SQLite)
-        db.query(FilePart).filter(FilePart.file_id.in_(file_ids)).delete(synchronize_session=False)
-        
-        # 3. Delete files from DB
-        db.query(File).filter(File.id.in_(file_ids)).delete(synchronize_session=False)
-        
-    # 3. Delete folders from DB (bottom up to avoid foreign key errors)
-    for fid in reversed(folder_ids):
-        db.query(Folder).filter(Folder.id == fid).delete()
-        
-    db.commit()
-    return {"status": "success"}
+    async with bin_service.bin_lock:
+        return bin_service.move_to_bin(db, "folder", folder_id)
 
+
+@app.get("/api/bin")
+def get_bin(db: Session = Depends(get_db)):
+    return bin_service.list_bin(db)
+
+
+@app.post("/api/bin/{kind}/{item_id}/restore")
+async def restore_bin_item(kind: str, item_id: int, db: Session = Depends(get_db)):
+    async with bin_service.bin_lock:
+        return bin_service.restore_item(db, kind, item_id)
+
+
+@app.delete("/api/bin/{kind}/{item_id}")
+async def purge_bin_item(kind: str, item_id: int, db: Session = Depends(get_db)):
+    async with bin_service.bin_lock:
+        return await bin_service.permanently_delete(db, kind, item_id)
 
 
 class RenameFolderRequest(BaseModel):
@@ -654,12 +631,12 @@ class RenameFolderRequest(BaseModel):
 
 @app.put("/api/folders/{folder_id}/rename")
 def rename_folder(folder_id: int, request: RenameFolderRequest, db: Session = Depends(get_db)):
-    db_folder = db.query(Folder).filter(Folder.id == folder_id).first()
+    db_folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.id == folder_id).first()
     if not db_folder:
         raise HTTPException(status_code=404, detail="Folder not found")
         
     if request.new_name != db_folder.name:
-        existing = db.query(Folder).filter(Folder.name == request.new_name, Folder.parent_id == db_folder.parent_id).first()
+        existing = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.name == request.new_name, Folder.parent_id == db_folder.parent_id).first()
         if existing:
             raise HTTPException(status_code=400, detail="A folder with this name already exists here.")
             
@@ -671,12 +648,12 @@ def rename_folder(folder_id: int, request: RenameFolderRequest, db: Session = De
 
 @app.put("/api/files/{file_id}/rename")
 def rename_file(file_id: int, request: RenameFileRequest, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
     if request.new_name != db_file.filename:
-        existing = db.query(File).filter(File.filename == request.new_name, File.folder_id == db_file.folder_id).first()
+        existing = db.query(File).filter(File.trashed_at.is_(None), File.filename == request.new_name, File.folder_id == db_file.folder_id).first()
         if existing:
             raise HTTPException(status_code=400, detail="A file with this name already exists in this folder.")
             
@@ -688,7 +665,7 @@ def rename_file(file_id: int, request: RenameFileRequest, db: Session = Depends(
 
 @app.post("/api/files/{file_id}/copy")
 def copy_file(file_id: int, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
@@ -696,7 +673,7 @@ def copy_file(file_id: int, db: Session = Depends(get_db)):
     base_name = f"Copy of {db_file.filename}"
     candidate_name = base_name
     counter = 1
-    while db.query(File).filter(File.filename == candidate_name, File.folder_id == db_file.folder_id).first():
+    while db.query(File).filter(File.trashed_at.is_(None), File.filename == candidate_name, File.folder_id == db_file.folder_id).first():
         candidate_name = f"Copy ({counter}) of {db_file.filename}"
         counter += 1
 
@@ -726,19 +703,19 @@ def copy_file(file_id: int, db: Session = Depends(get_db)):
 
 @app.put("/api/files/{file_id}/move")
 def move_file(file_id: int, request: MoveItemRequest, db: Session = Depends(get_db)):
-    db_file = db.query(File).filter(File.id == file_id).first()
+    db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
     if request.new_folder_id is not None:
-        folder = db.query(Folder).filter(Folder.id == request.new_folder_id).first()
+        folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.id == request.new_folder_id).first()
         if not folder:
             raise HTTPException(status_code=404, detail="Destination folder not found")
             
     if request.new_folder_id == db_file.folder_id:
         raise HTTPException(status_code=400, detail="The file or folder already exists in this location.")
 
-    existing = db.query(File).filter(File.filename == db_file.filename, File.folder_id == request.new_folder_id).first()
+    existing = db.query(File).filter(File.trashed_at.is_(None), File.filename == db_file.filename, File.folder_id == request.new_folder_id).first()
     if existing:
         raise HTTPException(status_code=400, detail="The file or folder already exists in this location.")
             
@@ -749,7 +726,7 @@ def move_file(file_id: int, request: MoveItemRequest, db: Session = Depends(get_
 
 @app.put("/api/folders/{folder_id}/move")
 def move_folder(folder_id: int, request: MoveItemRequest, db: Session = Depends(get_db)):
-    db_folder = db.query(Folder).filter(Folder.id == folder_id).first()
+    db_folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.id == folder_id).first()
     if not db_folder:
         raise HTTPException(status_code=404, detail="Folder not found")
         
@@ -757,7 +734,7 @@ def move_folder(folder_id: int, request: MoveItemRequest, db: Session = Depends(
         if request.new_folder_id == folder_id:
             raise HTTPException(status_code=400, detail="Cannot move folder into itself")
             
-        folder = db.query(Folder).filter(Folder.id == request.new_folder_id).first()
+        folder = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.id == request.new_folder_id).first()
         if not folder:
             raise HTTPException(status_code=404, detail="Destination folder not found")
             
@@ -766,12 +743,12 @@ def move_folder(folder_id: int, request: MoveItemRequest, db: Session = Depends(
         while curr.parent_id is not None:
             if curr.parent_id == folder_id:
                 raise HTTPException(status_code=400, detail="Cannot move folder into its own child")
-            curr = db.query(Folder).filter(Folder.id == curr.parent_id).first()
+            curr = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.id == curr.parent_id).first()
             
     if request.new_folder_id == db_folder.parent_id:
         raise HTTPException(status_code=400, detail="The file or folder already exists in this location.")
 
-    existing = db.query(Folder).filter(Folder.name == db_folder.name, Folder.parent_id == request.new_folder_id).first()
+    existing = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.name == db_folder.name, Folder.parent_id == request.new_folder_id).first()
     if existing:
         raise HTTPException(status_code=400, detail="The file or folder already exists in this location.")
             

@@ -5,6 +5,7 @@ import { formatSize, formatDate } from './utils/formatters';
 
 import Header from './components/Header';
 import Sidebar from './components/Sidebar';
+import BinView from './components/BinView';
 import Toolbar from './components/Toolbar';
 import TableView from './components/TableView';
 import GridView from './components/GridView';
@@ -34,6 +35,9 @@ function App() {
 
   const [currentFolderId, setCurrentFolderId] = useState(null);
   const currentFolderIdRef = useRef(null);
+  const [showBin, setShowBin] = useState(false);
+  const showBinRef = useRef(false);
+  const [binRefreshKey, setBinRefreshKey] = useState(0);
   const [contents, setContents] = useState({ folders: [], files: [] });
   const [totalStorageUsed, setTotalStorageUsed] = useState(0);
   const [breadcrumbs, setBreadcrumbs] = useState([{ id: null, name: 'My Clout' }]);
@@ -248,6 +252,11 @@ function App() {
   };
 
   const handleManualRefresh = async () => {
+    if (showBinRef.current) {
+      setBinRefreshKey(key => key + 1);
+      fetchStorage();
+      return;
+    }
     setIsRefreshing(true);
     const success = await fetchContents(currentFolderIdRef.current, true);
     setIsLoading(false);
@@ -836,6 +845,10 @@ function App() {
   };
 
   const handleNavigate = (folder) => {
+    setShowBin(false);
+    showBinRef.current = false;
+    setSelectedItems([]);
+    fetchContents(folder.id);
     setCurrentFolderId(folder.id);
     currentFolderIdRef.current = folder.id;
     if (folder.id === null) {
@@ -911,7 +924,9 @@ function App() {
         await fetchStorage();
       }
     } catch (err) {
-      console.error("Error deleting existing item for replacement:", err);
+      console.error("Error moving existing item to Bin for replacement:", err);
+      showToast(err.response?.data?.detail || "Could not move the existing item to Bin. Upload stopped.");
+      return;
     }
 
     if (uploadSource === 'drive' && driveFileToImport) {
@@ -1218,6 +1233,8 @@ function App() {
   };
 
   const handleLocateUploadedItem = async () => {
+    setShowBin(false);
+    showBinRef.current = false;
     try {
       const targetFolderId = uploadTargetFolderId;
       if (currentFolderIdRef.current !== targetFolderId) {
@@ -1251,6 +1268,8 @@ function App() {
   };
 
   const handleOpenUploadedFolder = async () => {
+    setShowBin(false);
+    showBinRef.current = false;
     if (!isFolderUploadState) return;
 
     try {
@@ -1488,18 +1507,10 @@ function App() {
     }
   };
 
-  const handleDelete = async (file) => {
-    try {
-      await axios.delete(`${API_BASE}/files/${file.id}`);
-    } catch (error) {
-      console.error("Error deleting file:", error);
-    }
-  };
-
   const handleDeleteFile = (file) => {
     setDeleteModal({
       isOpen: true,
-      title: 'Delete file?',
+      title: 'Move file to Bin?',
       itemName: file.filename,
       itemCount: 1,
       message: '',
@@ -1517,18 +1528,10 @@ function App() {
     });
   };
 
-  const handleDeleteFolder = async (folder) => {
-    try {
-      await axios.delete(`${API_BASE}/folders/${folder.id}`);
-    } catch (error) {
-      console.error("Error deleting folder:", error);
-    }
-  };
-
   const handleDeleteFolderItem = (folder) => {
     setDeleteModal({
       isOpen: true,
-      title: 'Delete folder?',
+      title: 'Move folder to Bin?',
       itemName: folder.name,
       itemCount: 1,
       message: '',
@@ -1559,28 +1562,29 @@ function App() {
   };
 
   const handleBatchDelete = () => {
-    if (selectedItems.length === 0) return;
-    if (connectionStatus !== 'connected') {
-      showToast(connectionStatus === 'connecting'
-        ? "Connecting to Telegram... please wait a moment."
-        : "Telegram is not connected.");
-      return;
-    }
-    const count = selectedItems.length;
+    if (showBinRef.current || selectedItems.length === 0) return;
+    const targets = [...selectedItems];
+    const count = targets.length;
     setDeleteModal({
       isOpen: true,
-      title: `Delete ${count} items?`,
+      title: `Move ${count} items to Bin?`,
       itemCount: count,
-      message: `Are you sure you want to delete ${count} items? This cannot be undone.`,
+      message: `Move ${count} items to the Bin? You can restore them later.`,
       onConfirm: async () => {
-        for (const sel of selectedItems) {
-          if (sel.type === 'file') await handleDelete(sel.item);
-          else await handleDeleteFolder(sel.item);
+        let moved = 0;
+        const failures = [];
+        for (const sel of targets) {
+          try {
+            await axios.delete(`${API_BASE}/${sel.type === 'file' ? 'files' : 'folders'}/${sel.item.id}`);
+            moved++;
+          } catch (error) {
+            failures.push(error.response?.data?.detail || 'An item could not be moved.');
+          }
         }
         setSelectedItems([]);
         fetchContents(currentFolderIdRef.current);
         fetchStorage();
-        showToast(`Deleted ${count} items`);
+        showToast(failures.length ? `Moved ${moved} of ${count} items. ${failures[0]}` : `Moved ${moved} items to Bin`);
       }
     });
   };
@@ -1608,7 +1612,7 @@ function App() {
     if (!folder || folder.id === null) return;
     setDeleteModal({
       isOpen: true,
-      title: 'Delete folder?',
+      title: 'Move folder to Bin?',
       itemName: folder.name,
       itemCount: 1,
       message: '',
@@ -1711,7 +1715,7 @@ function App() {
         activeTag === 'SELECT' ||
         Boolean(document.activeElement?.isContentEditable);
 
-      if (isInput) return;
+      if (isInput || showBinRef.current) return;
 
       // 2. Do not intercept background navigation or file shortcuts if any modal/dialog is open
       const isInsideModal = Boolean(e.target?.closest?.('.fixed.inset-0'));
@@ -1920,6 +1924,17 @@ function App() {
       <div className="flex-1 flex overflow-hidden">
         {/* LEFT SIDEBAR */}
         <Sidebar
+          isBin={showBin}
+          onNavigateBin={() => {
+            setShowBin(true);
+            showBinRef.current = true;
+            setSelectedItems([]);
+            setShowNewDropdown(false);
+            setShowFolderMenu(false);
+            setMainContextMenu(null);
+            setItemContextMenu(null);
+            setActiveRowMenu(null);
+          }}
           showNewDropdown={showNewDropdown}
           setShowNewDropdown={setShowNewDropdown}
           dropdownRef={dropdownRef}
@@ -1942,6 +1957,7 @@ function App() {
           className="flex-1 flex flex-col bg-[#131314] rounded-[24px] mb-4 mr-4 overflow-hidden relative"
           onContextMenu={(e) => {
             e.preventDefault();
+            if (showBinRef.current) return;
             setItemContextMenu(null);
             const menuWidth = 224; // w-56
             const menuHeight = 150;
@@ -1958,6 +1974,10 @@ function App() {
             setMainContextMenu({ x, y });
           }}
         >
+          {showBin ? <BinView refreshKey={binRefreshKey} onChanged={() => {
+            fetchStorage();
+            fetchContents(currentFolderIdRef.current);
+          }} /> : <>
           {/* CONTENT AREA */}
           <div
             ref={contentAreaRef}
@@ -2081,6 +2101,7 @@ function App() {
             )}
 
           </div>
+          </>}
         </div>
       </div>
 
@@ -2168,7 +2189,7 @@ function App() {
       />
 
       {/* Right-Click Context Menu in Main Content Area (Empty space) */}
-      {mainContextMenu && (
+      {!showBin && mainContextMenu && (
         <NewItemMenu
           className="fixed z-[100]"
           style={{ top: `${mainContextMenu.y}px`, left: `${mainContextMenu.x}px` }}
@@ -2185,7 +2206,7 @@ function App() {
       )}
 
       {/* Right-Click Context Menu for File or Folder (Shared ItemActionMenu) */}
-      {itemContextMenu && (
+      {!showBin && itemContextMenu && (
         <ItemActionMenu
           item={itemContextMenu.item}
           type={itemContextMenu.type}
@@ -2272,6 +2293,8 @@ function App() {
           axios.post(`${API_BASE}/connection/start`).catch(() => {});
         }}
         onDataRestored={() => {
+          setShowBin(false);
+          showBinRef.current = false;
           setCurrentFolderId(null);
           currentFolderIdRef.current = null;
           setBreadcrumbs([{ id: null, name: 'My Clout' }]);

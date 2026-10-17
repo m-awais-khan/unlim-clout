@@ -11,6 +11,8 @@ class Folder(Base):
     name = Column(String, index=True, nullable=False)
     parent_id = Column(Integer, ForeignKey("folders.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    trashed_at = Column(DateTime, nullable=True)
+    trash_batch_id = Column(String, nullable=True)
 
     # Relationships
     children = relationship("Folder", backref="parent", remote_side=[id])
@@ -25,6 +27,8 @@ class File(Base):
     filename = Column(String, index=True, nullable=False)
     file_size = Column(Integer, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    trashed_at = Column(DateTime, nullable=True)
+    trash_batch_id = Column(String, nullable=True)
 
     # Relationships
     folder = relationship("Folder", back_populates="files")

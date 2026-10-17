@@ -7,16 +7,20 @@ export default function DeleteModal({
   message,
   itemName,
   itemCount,
+  permanent = false,
   onClose,
   onConfirm
 }) {
   if (!isOpen) return null;
 
-  const displayTitle = title || (itemCount && itemCount > 1 ? `Delete ${itemCount} items?` : 'Delete item?');
+  const displayTitle = title || (permanent ? 'Delete permanently?' : 'Move to Bin?');
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-[2px] animate-in fade-in duration-150">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={displayTitle}
         className="bg-[#282A2C] border border-[#444746] rounded-[28px] p-6 max-w-[440px] w-full mx-4 shadow-2xl relative text-[#E8EAED] select-none"
         onClick={(e) => e.stopPropagation()}
       >
@@ -44,13 +48,13 @@ export default function DeleteModal({
           {message ? (
             message
           ) : itemCount && itemCount > 1 ? (
-            `Are you sure you want to delete ${itemCount} items? This cannot be undone.`
+            permanent ? `Permanently delete ${itemCount} items? This cannot be undone.` : `Move ${itemCount} items to the Bin? You can restore them later.`
           ) : itemName ? (
             <>
-              Are you sure you want to delete <span className="text-[#E8EAED] font-medium">"{itemName}"</span>? This cannot be undone.
+              {permanent ? 'Permanently delete ' : 'Move '}<span className="text-[#E8EAED] font-medium">"{itemName}"</span>{permanent ? '? This cannot be undone.' : ' to the Bin? You can restore it later.'}
             </>
           ) : (
-            'Are you sure you want to delete this item? This cannot be undone.'
+            permanent ? 'Permanently delete this item? This cannot be undone.' : 'Move this item to the Bin? You can restore it later.'
           )}
         </p>
 
@@ -71,7 +75,7 @@ export default function DeleteModal({
             }}
             className="cursor-pointer px-6 py-2.5 bg-[#F28B82] hover:bg-[#EE675C] text-[#601410] rounded-full text-sm font-semibold transition-colors shadow-md"
           >
-            Delete
+            {permanent ? 'Delete permanently' : 'Move to Bin'}
           </button>
         </div>
       </div>

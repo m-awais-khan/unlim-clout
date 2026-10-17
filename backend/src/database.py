@@ -1,5 +1,5 @@
 import os
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 from src.models import Base
 
@@ -18,8 +18,16 @@ engine = create_engine(
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-def init_db():
-    Base.metadata.create_all(bind=engine)
+def init_db(bind=None):
+    bind = bind or engine
+    Base.metadata.create_all(bind=bind)
+    # Additive, repeatable upgrade for existing catalogs. NULL means active.
+    with bind.begin() as connection:
+        for table in ("folders", "files"):
+            columns = {column["name"] for column in inspect(connection).get_columns(table)}
+            for name, sql_type in (("trashed_at", "DATETIME"), ("trash_batch_id", "VARCHAR")):
+                if name not in columns:
+                    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
 
 def get_db():
     db = SessionLocal()

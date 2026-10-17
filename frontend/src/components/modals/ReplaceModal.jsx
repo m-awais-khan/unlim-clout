@@ -28,11 +28,11 @@ export default function ReplaceModal({
         <p className="mt-4 text-sm text-[#C4C7C5] leading-relaxed">
           {replaceModal.type === 'folder' ? (
             <>
-              A folder named <span className="text-[#E8EAED] font-medium">"{replaceModal.name}"</span> already exists in this location. Uploading will replace the existing folder and all its contents.
+              A folder named <span className="text-[#E8EAED] font-medium">"{replaceModal.name}"</span> already exists in this location. The existing folder and its contents will move to the Bin before the new upload. You can restore them later.
             </>
           ) : (
             <>
-              A file named <span className="text-[#E8EAED] font-medium">"{replaceModal.name}"</span> already exists in this location. Uploading will replace the existing file.
+              A file named <span className="text-[#E8EAED] font-medium">"{replaceModal.name}"</span> already exists in this location. The existing file will move to the Bin before the new upload. You can restore it later.
             </>
           )}
         </p>

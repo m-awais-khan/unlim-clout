@@ -454,8 +454,8 @@ async def download_file_from_telegram(message_ids: list[int], output_path: str, 
                 pass
         raise
 
-async def delete_messages_from_telegram(message_ids: list[int]):
-    """Deletes messages from telegram (best-effort)."""
+async def delete_messages_from_telegram(message_ids: list[int], strict: bool = False):
+    """Delete remote messages; explicit Bin purges must report failures."""
     if not message_ids:
         return
     try:
@@ -466,4 +466,6 @@ async def delete_messages_from_telegram(message_ids: list[int]):
             await app.start()
         await app.delete_messages(chat_id=TARGET_CHAT_ID, message_ids=message_ids)
     except Exception as e:
+        if strict:
+            raise
         logger.warning(f"Could not delete message(s) {message_ids} from Telegram (permission denied or already deleted): {e}")

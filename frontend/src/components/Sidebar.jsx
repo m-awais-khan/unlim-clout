@@ -12,6 +12,8 @@ export default function Sidebar({
   folderInputRef,
   uploading,
   onNavigateRoot,
+  onNavigateBin,
+  isBin = false,
   totalStorageUsed,
   onShowStorageToast,
   driveEnabled = false,
@@ -30,8 +32,9 @@ export default function Sidebar({
       {/* New Button */}
       <div className="relative mb-[20px] w-max self-start" style={{ marginBottom: '20px' }} ref={dropdownRef}>
         <button
+          disabled={isBin}
           onClick={() => setShowNewDropdown(!showNewDropdown)}
-          className="cursor-pointer flex items-center justify-center gap-3 bg-[#37393b] text-white hover:bg-[#494d53] hover:shadow-md transition-all rounded-[16px] font-medium select-none"
+          className="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-3 bg-[#37393b] text-white hover:bg-[#494d53] hover:shadow-md transition-all rounded-[16px] font-medium select-none"
           style={{ width: '101px', height: '56px', minWidth: '101px', minHeight: '56px' }}
         >
           <Plus size={24} />
@@ -65,7 +68,8 @@ export default function Sidebar({
       <nav className="flex flex-col gap-1 w-full text-[14px]">
         <button
           onClick={onNavigateRoot}
-          className="cursor-pointer flex items-center justify-between px-3 py-2 bg-[#004A77] text-[#C2E7FF] rounded-full w-full"
+          aria-current={!isBin ? 'page' : undefined}
+          className={`cursor-pointer flex items-center justify-between px-3 py-2 rounded-full w-full ${!isBin ? 'bg-[#004A77] text-[#C2E7FF]' : 'text-slate-200 hover:bg-[#28292C]'}`}
         >
           <div className="flex items-center gap-4">
             <svg
@@ -88,7 +92,11 @@ export default function Sidebar({
             <span>Starred</span>
           </div>
         </button>
-        <button className="cursor-pointer flex items-center justify-between px-3 py-2 text-slate-200 hover:bg-[#28292C] rounded-full w-full">
+        <button
+          onClick={onNavigateBin}
+          aria-current={isBin ? 'page' : undefined}
+          className={`cursor-pointer flex items-center justify-between px-3 py-2 rounded-full w-full ${isBin ? 'bg-[#004A77] text-[#C2E7FF]' : 'text-slate-200 hover:bg-[#28292C]'}`}
+        >
           <div className="flex items-center gap-4">
             <Trash size={18} />
             <span>Bin</span>
