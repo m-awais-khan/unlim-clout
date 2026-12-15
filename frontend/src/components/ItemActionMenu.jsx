@@ -315,12 +315,12 @@ export default function ItemActionMenu({
         <span className="text-xs text-[#8E918F]">Ctrl+Alt+E</span>
       </button>
 
-      {/* --- FILE ONLY: Make a copy --- */}
-      {!isFolder && !multiple && (
+      {/* --- Make a copy of a file or folder --- */}
+      {!multiple && handleMakeCopy && (
         <button
           onClick={(e) => {
             e.stopPropagation();
-            if (handleMakeCopy) handleMakeCopy(targetItem);
+            handleMakeCopy(targetItem, isFolder ? 'folder' : 'file');
             onClose();
           }}
           onMouseEnter={() => setActiveSubmenu(null)}
@@ -330,7 +330,6 @@ export default function ItemActionMenu({
             <Copy size={18} className="text-[#C4C7C5]" />
             <span className="font-normal text-[14px]">Make a copy</span>
           </div>
-          <span className="text-xs text-[#8E918F]">Ctrl+C then Ctrl+V</span>
         </button>
       )}
 

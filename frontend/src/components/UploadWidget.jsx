@@ -30,6 +30,8 @@ export default function UploadWidget({
   handleLocateUploadedItem
 }) {
   if (!uploadWidgetOpen) return null;
+  const failed = uploadCancelled && timeLeftText === 'Upload failed';
+  const unknown = uploadCancelled && timeLeftText === 'Upload status unknown';
 
   const isFolderOpened = Boolean(
     uploadComplete &&
@@ -45,8 +47,8 @@ export default function UploadWidget({
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 bg-[#202124]">
         <span className="text-sm font-medium">
-          {uploadCancelled
-            ? `${isFolderUploadState ? '1' : uploadStats.total} upload${(!isFolderUploadState && uploadStats.total > 1) ? 's' : ''} cancelled`
+          {unknown ? 'Upload status unknown' : uploadCancelled
+            ? `${isFolderUploadState ? '1' : uploadStats.total} upload${(!isFolderUploadState && uploadStats.total > 1) ? 's' : ''} ${failed ? 'failed' : 'cancelled'}`
             : uploadComplete
               ? `${uploadStats.total} upload${uploadStats.total > 1 ? 's' : ''} complete`
               : isFolderUploadState
@@ -123,7 +125,7 @@ export default function UploadWidget({
               </span>
               {uploadCancelled ? (
                 <span className="text-xs text-[#9AA0A6] whitespace-nowrap ml-1">
-                  Upload cancelled
+                  {unknown ? 'Reconnect and refresh' : failed ? 'Upload failed' : 'Upload cancelled'}
                 </span>
               ) : (
                 <span className="text-xs text-[#9AA0A6] whitespace-nowrap">

@@ -8,9 +8,15 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
+function Assert-NativeSuccess([string]$Stage) {
+    if ($LASTEXITCODE -ne 0) { throw "$Stage failed (exit $LASTEXITCODE). No deliverables were copied." }
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = Resolve-Path "$ScriptDir\.."
 Set-Location $ProjectRoot
+$BinDir = "$ProjectRoot\src-tauri\bin"
+$BackendDir = "$ProjectRoot\backend"
+$Version = (Get-Content "$ProjectRoot\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host "       Building Unlim Clout Desktop Application         " -ForegroundColor Cyan
@@ -48,8 +54,8 @@ if (-not $hasCargo) {
 if (-not $SkipBackend) {
     Write-Host "`n[2/4] Freezing Python Backend into Tauri sidecar binary..." -ForegroundColor Yellow
     
-    # Terminate any running app or backend instances to prevent file locks or port collisions
-    Get-Process -Name "backend", "backend-x86_64-pc-windows-msvc", "UnlimClout-portable", "unlim-clout-desktop" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Do not stop processes by executable name: another project may share it.
+    # If build output is locked, close that running Unlim Clout instance first.
 
     # Ensure src-tauri/bin directory exists
     $BinDir = "$ProjectRoot\src-tauri\bin"
@@ -62,21 +68,31 @@ if (-not $SkipBackend) {
     Set-Location $BackendDir
 
     try {
-        if ($hasUv) {
+        $LocalPython = "$BackendDir\.venv\Scripts\python.exe"
+        if (Test-Path $LocalPython) {
+            Write-Host "Using the existing backend virtual environment..." -ForegroundColor Gray
+            & $LocalPython -m PyInstaller "unlim_clout_backend.spec" --distpath "$BinDir" --noconfirm
+            Assert-NativeSuccess "Backend build"
+        } elseif ($hasUv) {
             Write-Host "Using uv in $BackendDir..." -ForegroundColor Gray
             if (-not (Test-Path "$BackendDir\.venv")) {
                 Write-Host "Creating virtual environment in backend\.venv..." -ForegroundColor Gray
                 uv venv
+                Assert-NativeSuccess "Virtual environment creation"
             }
             Write-Host "Installing/verifying build requirements in backend\.venv..." -ForegroundColor Gray
             uv pip install -r "requirements-build.txt"
+            Assert-NativeSuccess "Backend requirements"
             Write-Host "Running PyInstaller via uv..." -ForegroundColor Gray
-            uv run pyinstaller "unlim_clout_backend.spec" --distpath "$BinDir" --noconfirm
+            & $LocalPython -m PyInstaller "unlim_clout_backend.spec" --distpath "$BinDir" --noconfirm
+            Assert-NativeSuccess "Backend build"
         } elseif ($hasPython) {
             Write-Host "Using pip to install build requirements..." -ForegroundColor Gray
             pip install -r "requirements-build.txt"
+            Assert-NativeSuccess "Backend requirements"
             Write-Host "Running PyInstaller..." -ForegroundColor Gray
             pyinstaller "unlim_clout_backend.spec" --distpath "$BinDir" --noconfirm
+            Assert-NativeSuccess "Backend build"
         } else {
             Write-Error "Neither uv nor Python was found to build the backend."
         }
@@ -98,8 +114,12 @@ if (-not $SkipBackend) {
 if (-not $SkipFrontend) {
     Write-Host "`n[3/4] Building React 19 / Vite Frontend..." -ForegroundColor Yellow
     Set-Location "$ProjectRoot\frontend"
-    npm install
+    if (-not (Test-Path 'node_modules')) {
+        npm ci
+        Assert-NativeSuccess "Frontend dependencies"
+    }
     npm run build
+    Assert-NativeSuccess "Frontend build"
     Set-Location $ProjectRoot
     Write-Host "Frontend build completed successfully." -ForegroundColor Green
 } else {
@@ -108,20 +128,30 @@ if (-not $SkipFrontend) {
 
 # 4. Build Tauri Desktop Application
 Write-Host "`n[4/4] Compiling Tauri Desktop Application (Windows Installer & Exe)..." -ForegroundColor Yellow
-npx @tauri-apps/cli build
+if ($Target -eq 'debug') {
+    npx --no-install @tauri-apps/cli build --debug
+} elseif ($Target -eq 'release') {
+    npx --no-install @tauri-apps/cli build
+} else {
+    throw "Unsupported target '$Target'. Use release or debug."
+}
+Assert-NativeSuccess "Desktop bundle build"
 
 # 5. Collect Deliverables
-$DistDesktop = "$ProjectRoot\dist-desktop"
+$DistDesktop = "$ProjectRoot\dist-desktop\$Version"
 if (-not (Test-Path $DistDesktop)) {
     New-Item -ItemType Directory -Path $DistDesktop -Force | Out-Null
 }
 
-$TauriBundle = "$ProjectRoot\src-tauri\target\release\bundle"
-if (Test-Path $TauriBundle) {
-    Copy-Item -Path "$TauriBundle\*" -Destination $DistDesktop -Recurse -Force
+$TauriBundle = "$ProjectRoot\src-tauri\target\$Target\bundle"
+foreach ($BundleType in @('nsis', 'msi')) {
+    $Destination = Join-Path $DistDesktop $BundleType
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    Get-ChildItem -Path "$TauriBundle\$BundleType\*_$Version`_*" -File -ErrorAction SilentlyContinue |
+        Copy-Item -Destination $Destination -Force
 }
 
-$Standalone = "$ProjectRoot\src-tauri\target\release\unlim-clout-desktop.exe"
+$Standalone = "$ProjectRoot\src-tauri\target\$Target\unlim-clout-desktop.exe"
 if (Test-Path $Standalone) {
     Copy-Item -Path $Standalone -Destination "$DistDesktop\UnlimClout-portable.exe" -Force
 }
@@ -133,15 +163,7 @@ if (Test-Path $BackendSrc) {
     Copy-Item -Path $BackendSrc -Destination "$DistDesktop\backend.exe" -Force
 }
 
-# Also ensure backend is available in user AppData for global portable launches
-$AppDataBin = "$env:APPDATA\UnlimClout\bin"
-if (-not (Test-Path $AppDataBin)) {
-    New-Item -ItemType Directory -Path $AppDataBin -Force | Out-Null
-}
-if (Test-Path $BackendSrc) {
-    Copy-Item -Path $BackendSrc -Destination "$AppDataBin\backend.exe" -Force
-    Copy-Item -Path $BackendSrc -Destination "$AppDataBin\backend-x86_64-pc-windows-msvc.exe" -Force
-}
+# Building never installs or updates AppData. Installation is a separate action.
 
 Write-Host "`n========================================================" -ForegroundColor Green
 Write-Host " BUILD SUCCESS! Desktop artifacts copied to: $DistDesktop" -ForegroundColor Green

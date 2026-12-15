@@ -48,9 +48,7 @@ hidden_imports += collect_submodules("sqlalchemy")
 hidden_imports += collect_submodules("src")
 
 datas = collect_data_files("pyrogram")
-env_file = os.path.join(BASE_DIR, ".env")
-if os.path.exists(env_file):
-    datas.append((env_file, "."))
+# Local credentials, catalogs and Telegram sessions must never enter a release.
 
 # Add backend/src as source package
 a = Analysis(

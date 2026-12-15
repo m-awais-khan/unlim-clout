@@ -72,6 +72,20 @@ class TransferEngine:
             # 3. Clean up partial file and temp dirs on Colab Google Drive
             try:
                 session_state, contents_client = self._get_colab_client()
+                # Capture the latest acknowledged chunks after interruption,
+                # before deleting the remote status file.
+                try:
+                    with tempfile.TemporaryDirectory(prefix="clout-cancel-") as receipt_dir:
+                        receipt_path = os.path.join(receipt_dir, "status.json")
+                        contents_client.download(f"content/clout_job_{job_id}.json", receipt_path)
+                        with open(receipt_path) as receipt_file:
+                            last = json.load(receipt_file)
+                        for key in ("uploaded_message_ids", "message_ids", "manifest", "expected_files", "total_bytes"):
+                            if key in last:
+                                self.active_jobs[job_id][key] = last[key]
+                except Exception:
+                    # The backend retains all receipts already observed.
+                    self.active_jobs[job_id]["cleanup_uncertain"] = True
                 partial_path = self.active_jobs[job_id].get("partial_file_path")
                 if partial_path:
                     # Strip leading /content/ to get relative path for ContentsClient
@@ -205,6 +219,13 @@ STATUS_FILE = f"/content/clout_job_{{JOB_ID}}.json"
 
 def write_status(data):
     try:
+        # Preserve receipts and source manifest when a later progress/error
+        # update contains only status fields.
+        previous = {{}}
+        if os.path.exists(STATUS_FILE):
+            with open(STATUS_FILE) as old:
+                previous = json.load(old)
+        data = {{**previous, **data}}
         tmp_file = f"{{STATUS_FILE}}.tmp"
         with open(tmp_file, "w") as f:
             json.dump(data, f)
@@ -329,6 +350,7 @@ async def main():
                 progress_args=(0,)
             )
             message_ids.append(msg.id)
+            write_status({{"message_ids": message_ids, "uploaded_message_ids": message_ids}})
         else:
             with open(target_path, "rb") as src:
                 offset = 0
@@ -352,6 +374,7 @@ async def main():
                         progress_args=(offset,)
                     )
                     message_ids.append(msg.id)
+                    write_status({{"message_ids": message_ids, "uploaded_message_ids": message_ids}})
                     offset += written
                     if os.path.exists(part_path):
                         os.remove(part_path)
@@ -494,6 +517,11 @@ STATUS_FILE = f"/content/clout_job_{{JOB_ID}}.json"
 
 def write_status(data):
     try:
+        previous = {{}}
+        if os.path.exists(STATUS_FILE):
+            with open(STATUS_FILE) as old:
+                previous = json.load(old)
+        data = {{**previous, **data}}
         tmp_file = f"{{STATUS_FILE}}.tmp"
         with open(tmp_file, "w") as f:
             json.dump(data, f)
@@ -559,7 +587,9 @@ async def main():
     # Collect all files recursively
     all_files = []
     total_folder_bytes = 0
-    for root, dirs, files in os.walk(target_folder):
+    def walk_error(error):
+        raise error
+    for root, dirs, files in os.walk(target_folder, onerror=walk_error):
         dirs.sort()
         files.sort()
         for file_name in files:
@@ -568,11 +598,13 @@ async def main():
                 sz = os.path.getsize(p)
                 total_folder_bytes += sz
                 all_files.append((p, file_name, sz))
-            except Exception:
-                pass
+            except OSError:
+                raise RuntimeError("A source file could not be read. Folder replacement was stopped.")
 
     folder_name = os.path.basename(target_folder.rstrip("/"))
     total_files = len(all_files)
+    expected_files = [{{"rel_path": os.path.relpath(p, target_folder).replace("\\\\", "/"),
+                       "file_size": size}} for p, name, size in all_files]
 
     if not all_files:
         write_status({{"status": "failed", "error": "Selected folder is empty or has no accessible files."}})
@@ -582,6 +614,7 @@ async def main():
         "status": "connecting",
         "folder_name": folder_name,
         "total_files": total_files,
+        "expected_files": expected_files,
         "completed_files": 0,
         "current_file": all_files[0][1],
         "total_bytes": total_folder_bytes,
@@ -620,6 +653,7 @@ async def main():
         return progress_cb
 
     manifest = []
+    uploaded_message_ids = []
     tmp_dir = f"/content/tmp_upload_{{JOB_ID}}"
     os.makedirs(tmp_dir, exist_ok=True)
 
@@ -648,6 +682,8 @@ async def main():
                     progress=cb
                 )
                 file_msg_ids.append(msg.id)
+                uploaded_message_ids.append(msg.id)
+                write_status({{"uploaded_message_ids": uploaded_message_ids}})
                 cum_bytes[0] += f_size
             else:
                 # File > 2GB: Split into local parts, upload parts, delete parts immediately!
@@ -692,6 +728,8 @@ async def main():
                         progress=cb
                     )
                     file_msg_ids.append(msg.id)
+                    uploaded_message_ids.append(msg.id)
+                    write_status({{"uploaded_message_ids": uploaded_message_ids}})
                     cum_bytes[0] += p_sz
 
                 # Crucial step: immediately delete local parts from VM to free storage!
@@ -712,7 +750,9 @@ async def main():
             "total_bytes": total_folder_bytes,
             "transferred_bytes": total_folder_bytes,
             "percent": 100,
-            "manifest": manifest
+            "manifest": manifest,
+            "expected_files": expected_files,
+            "uploaded_message_ids": uploaded_message_ids
         }}
         write_status(res_payload)
         print("__CLOUT_JOB_RESULT__" + json.dumps(res_payload))
@@ -1109,12 +1149,16 @@ if __name__ == "__main__":
                         "total_files": remote_data.get("total_files", self.active_jobs[job_id].get("total_files", 0)),
                         "current_file": remote_data.get("current_file", self.active_jobs[job_id].get("current_file", "")),
                     })
+                    if "expected_files" in remote_data:
+                        self.active_jobs[job_id]["expected_files"] = remote_data["expected_files"]
+                    if "uploaded_message_ids" in remote_data:
+                        self.active_jobs[job_id]["uploaded_message_ids"] = remote_data["uploaded_message_ids"]
                     if remote_data.get("message_ids"):
                         self.active_jobs[job_id]["message_ids"] = remote_data["message_ids"]
                     if remote_data.get("manifest"):
                         self.active_jobs[job_id]["manifest"] = remote_data["manifest"]
 
-                    if remote_data.get("status") in ("completed", "failed"):
+                    if remote_data.get("status") in ("completed", "failed", "cancelled"):
                         final_result = remote_data
                         break
             except Exception:
@@ -1164,6 +1208,9 @@ if __name__ == "__main__":
         # If Colab process finished with code 0 and reached completed or made progress
         if proc.returncode == 0:
             if final_result and final_result.get("status") == "completed":
+                for key in ("total_bytes", "total_files", "completed_files", "expected_files", "uploaded_message_ids"):
+                    if key in final_result:
+                        self.active_jobs[job_id][key] = final_result[key]
                 self.active_jobs[job_id].update({
                     "status": "completed",
                     "percent": 100,
@@ -1172,7 +1219,8 @@ if __name__ == "__main__":
                     "manifest": final_result.get("manifest", self.active_jobs[job_id].get("manifest", []))
                 })
                 return final_result.get("manifest") or final_result.get("destination_path") or final_result.get("message_ids", [])
-            elif not (final_result and final_result.get("status") == "failed"):
+            elif (not self.active_jobs[job_id].get("job_type", "").endswith("to_telegram")
+                  and not (final_result and final_result.get("status") in ("failed", "cancelled"))):
                 self.active_jobs[job_id].update({
                     "status": "completed",
                     "percent": 100,

@@ -1,15 +1,19 @@
 {
   "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/crates/tauri-cli/schema.json",
   "productName": "Unlim Clout",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.unlimclout.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev --prefix frontend",
+    "beforeDevCommand": {
+      "script": "node frontend/scripts/require-dev-launcher.mjs",
+      "wait": true
+    },
     "beforeBuildCommand": "npm run build --prefix frontend",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://127.0.0.1:5273",
     "frontendDist": "../frontend/dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "Unlim Clout",

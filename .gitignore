@@ -17,6 +17,7 @@ wheels/
 cloud_storage.db
 unlim_clout.db
 settings.json
+.backend.lock
 
 # Node & Frontend
 node_modules/
@@ -27,7 +28,10 @@ src-tauri/target/
 src-tauri/bin/*.exe
 !src-tauri/bin/.gitkeep
 
-# Local data & sync tools
+# Local data, internal notes & sync tools
 scripts/sync_channel_to_db.py
 result.json
+HANDOFF.md
+PENDING_VERIFICATION_CHECKLIST.md
+PROJECT_BACKLOG.md
 

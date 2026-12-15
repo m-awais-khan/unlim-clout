@@ -13,13 +13,16 @@ import requests
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Body
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 from pydantic import BaseModel
 
-from .database import get_db
-from .models import Folder, File, FilePart, TransferJob
+from .database import get_db, DB_PATH
+from .models import Folder, File, FilePart, TransferJob, UploadStage
 from .settings_manager import load_settings, save_settings
 from . import telegram_utils as tu
-from .bin_service import require_active_folder, move_to_bin
+from .bin_service import require_active_folder
+from .bin_service import bin_lock
+from . import replacement_service as replacements
 
 logger = logging.getLogger("drive_routes")
 drive_router = APIRouter(prefix="/api/drive", tags=["drive"])
@@ -46,6 +49,7 @@ class DriveImportRequest(BaseModel):
     drive_file_path: str
     destination_folder_id: Optional[int] = None
     custom_filename: Optional[str] = None
+    replacements: Optional[List[Dict[str, Any]]] = None
 
 DriveUploadRequest = DriveImportRequest
 
@@ -53,6 +57,7 @@ class DriveImportFolderRequest(BaseModel):
     drive_folder_path: str
     destination_folder_id: Optional[int] = None
     custom_folder_name: Optional[str] = None
+    replacements: Optional[List[Dict[str, Any]]] = None
 
 class DriveExportRequest(BaseModel):
     destination_drive_dir: Optional[str] = None
@@ -62,8 +67,8 @@ import sys
 # Prevent black console window popups when invoking docker CLI on Windows
 SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-WORKER_CONTAINER_NAME = "clout_colab_worker"
-WORKER_FIXED_URL = "http://127.0.0.1:8001"
+from .worker_runtime import WorkerRuntime, WorkerUnavailable
+worker_runtime = WorkerRuntime(DB_PATH)
 DEFAULT_DRIVE_STAGING = "/content/drive/MyDrive/CloutStaging"
 
 def is_docker_installed() -> tuple[bool, Optional[str]]:
@@ -115,85 +120,42 @@ def try_launch_docker_desktop() -> bool:
     return False
 
 def is_worker_container_running() -> bool:
-    try:
-        res = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", WORKER_CONTAINER_NAME],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-            creationflags=SUBPROCESS_FLAGS
-        )
-        return res.returncode == 0 and res.stdout.strip().lower() == "true"
-    except Exception:
-        return False
+    return worker_runtime.running()
+
 
 def start_worker_container() -> tuple[bool, str, str]:
-    installed, ver = is_docker_installed()
+    installed, _ = is_docker_installed()
     if not installed:
-        return False, "docker_not_installed", "Docker Desktop is not installed on this system. Please install Docker Desktop to use Google Drive features."
-
+        return False, "docker_not_installed", "Install Docker Desktop to use Google Drive features."
     if not is_docker_daemon_running():
         launched = try_launch_docker_desktop()
-        msg = "Docker Desktop is starting. Please leave Docker Desktop running." if launched else "Docker Desktop is not running. Please open Docker Desktop on your PC and leave it running."
-        return False, "docker_daemon_offline", msg
-
-    if is_worker_container_running():
-        return True, "docker_ready", "Container already running"
-
-    res = subprocess.run(
-        ["docker", "start", WORKER_CONTAINER_NAME],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=15,
-        creationflags=SUBPROCESS_FLAGS
-    )
-    if res.returncode == 0:
+        return False, "docker_daemon_offline", "Docker Desktop is starting." if launched else "Open Docker Desktop and try again."
+    try:
+        worker_runtime.start()
         return True, "docker_ready", "Container started"
+    except WorkerUnavailable as exc:
+        return False, "docker_error", str(exc)
 
-    run_cmd = [
-        "docker", "run", "-d",
-        "--name", WORKER_CONTAINER_NAME,
-        "-p", "8001:8001",
-        "-v", "clout_colab_config:/root/.config/colab-cli",
-        "unlimclout-clout-colab-worker"
-    ]
-    res_run = subprocess.run(
-        run_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=20,
-        creationflags=SUBPROCESS_FLAGS
-    )
-    if res_run.returncode == 0:
-        return True, "docker_ready", "Container created and started"
-    return False, "docker_error", f"Failed to start container: {res_run.stderr.strip()}"
 
 def stop_worker_container_and_colab() -> Dict[str, Any]:
+    def stop_session(url):
+        try:
+            requests.post(f"{url}/colab/session/stop", timeout=6)
+        except Exception:
+            pass
     try:
-        requests.post(f"{WORKER_FIXED_URL}/colab/session/stop", timeout=6)
-    except Exception:
-        pass
-
-    try:
-        subprocess.run(
-            ["docker", "stop", WORKER_CONTAINER_NAME],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=12,
-            creationflags=SUBPROCESS_FLAGS
-        )
-    except Exception:
-        pass
-
-
+        worker_runtime.stop(stop_session)
+    except WorkerUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     save_settings({"drive_enabled": False})
     return {"status": "stopped", "resources_freed": True}
 
+
 def get_worker_url() -> str:
-    return WORKER_FIXED_URL
+    try:
+        return worker_runtime.url()
+    except WorkerUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 # --- Settings Endpoints ---
 
@@ -204,7 +166,7 @@ def get_current_settings():
     target_chat = tu.TARGET_CHAT_ID or settings.get("target_chat_id", "")
     return {
         "drive_enabled": settings.get("drive_enabled", False),
-        "worker_url": WORKER_FIXED_URL,
+        "worker_url": worker_runtime.last_url or "",
         "staging_dir": DEFAULT_DRIVE_STAGING,
         "telegram_configured": bool(bot_token and target_chat),
         "bot_token": bot_token,
@@ -252,7 +214,7 @@ def save_telegram_settings(req: TelegramSettingsRequest):
         logger.warning(f"Could not reach api.telegram.org to verify token (may be blocked by ISP): {e}")
         bot_user = {"username": "configured_bot"}
 
-    # Save to settings.json
+    # Persist settings in the catalog database.
     save_settings({
         "bot_token": bot_token,
         "target_chat_id": target_chat_id,
@@ -388,7 +350,9 @@ def export_backup_data(db: Session = Depends(get_db)):
     Exports full cloud storage catalog (folders, files, chunks) and Telegram credentials
     into an integrity-validated .clout backup JSON file.
     """
-    settings = load_settings()
+    # One read snapshot prevents an export from mixing pre/post-restore rows.
+    db.execute(text("BEGIN"))
+    settings = load_settings(db)
     folders = db.query(Folder).order_by(Folder.id).all()
     files = db.query(File).order_by(File.id).all()
     file_parts = db.query(FilePart).order_by(FilePart.id).all()
@@ -432,8 +396,9 @@ def export_backup_data(db: Session = Depends(get_db)):
     canonical_bytes = json.dumps(database_payload, sort_keys=True).encode("utf-8")
     checksum = hashlib.sha256(canonical_bytes).hexdigest()
 
-    bot_token = tu.BOT_TOKEN or settings.get("bot_token", "")
-    target_chat = tu.TARGET_CHAT_ID or settings.get("target_chat_id", "")
+    saved_credentials = settings.get("telegram_credentials_saved", False)
+    bot_token = settings.get("bot_token", "") if saved_credentials else tu.BOT_TOKEN or settings.get("bot_token", "")
+    target_chat = settings.get("target_chat_id", "") if saved_credentials else tu.TARGET_CHAT_ID or settings.get("target_chat_id", "")
 
     backup_content = {
         "app": "unlim-clout",
@@ -447,7 +412,7 @@ def export_backup_data(db: Session = Depends(get_db)):
         },
         "settings": {
             "drive_enabled": settings.get("drive_enabled", False),
-            "worker_url": settings.get("worker_url", WORKER_FIXED_URL),
+            "worker_url": settings.get("worker_url", ""),
             "staging_dir": settings.get("staging_dir", DEFAULT_DRIVE_STAGING),
             "auto_cleanup_parts": settings.get("auto_cleanup_parts", True)
         },
@@ -471,157 +436,48 @@ async def import_backup_data(
     payload: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
-    """
-    Atomically restores and completely overwrites existing database records and
-    settings with data from an Unlim Clout backup file.
-    """
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Invalid backup file structure.")
+    from . import main as api
+    from .backup_service import prepare_backup, restore_catalog
+    from .bin_service import bin_lock
 
-    if payload.get("app") != "unlim-clout":
-        raise HTTPException(status_code=400, detail="Invalid backup file: Not an Unlim Clout backup archive.")
-
-    db_data = payload.get("database")
-    if not isinstance(db_data, dict):
-        raise HTTPException(status_code=400, detail="Backup file is missing database records.")
-
-    # Integrity verification
-    checksum = payload.get("checksum")
-    if checksum:
-        canonical = json.dumps(db_data, sort_keys=True).encode("utf-8")
-        actual_hash = hashlib.sha256(canonical).hexdigest()
-        if actual_hash != checksum:
-            raise HTTPException(status_code=400, detail="Checksum mismatch: Backup data appears to be corrupted.")
-
-    folders_raw = db_data.get("folders", [])
-    files_raw = db_data.get("files", [])
-    file_parts_raw = db_data.get("file_parts", [])
-
-    # Parse new Bin metadata before any destructive write. Old backups stay active.
-    trash_metadata = {}
-    try:
-        for kind, rows in (("folder", folders_raw), ("file", files_raw)):
-            for row in rows:
-                timestamp, batch = row.get("trashed_at"), row.get("trash_batch_id")
-                if bool(timestamp) != bool(batch) or (batch and not isinstance(batch, str)):
-                    raise ValueError("Incomplete Bin metadata")
-                parsed = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if timestamp else None
-                if parsed and parsed.tzinfo:
-                    parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-                trash_metadata[(kind, row["id"])] = (parsed, batch)
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise HTTPException(400, "Invalid Bin metadata in backup. No data was changed.") from exc
-
-    # User policy: Overwrite all previous data with new imported data
-    try:
-        # Atomic clear of current database tables in child-to-parent order
-        db.query(TransferJob).delete()
-        db.query(FilePart).delete()
-        db.query(File).delete()
-        db.query(Folder).delete()
-        db.commit()
-
-        # Insert folders
-        for f in folders_raw:
-            created_at = None
-            if f.get("created_at"):
-                try:
-                    created_at = datetime.datetime.fromisoformat(f["created_at"].replace("Z", "+00:00"))
-                except Exception:
-                    pass
-            new_folder = Folder(
-                id=f["id"],
-                name=f["name"],
-                trashed_at=trash_metadata[("folder", f["id"])][0],
-                trash_batch_id=trash_metadata[("folder", f["id"])][1],
-                parent_id=f.get("parent_id"),
-                created_at=created_at or datetime.datetime.utcnow()
-            )
-            db.add(new_folder)
-        db.commit()
-
-        # Insert files
-        for fl in files_raw:
-            created_at = None
-            if fl.get("created_at"):
-                try:
-                    created_at = datetime.datetime.fromisoformat(fl["created_at"].replace("Z", "+00:00"))
-                except Exception:
-                    pass
-            new_file = File(
-                id=fl["id"],
-                folder_id=fl.get("folder_id"),
-                filename=fl["filename"],
-                trashed_at=trash_metadata[("file", fl["id"])][0],
-                trash_batch_id=trash_metadata[("file", fl["id"])][1],
-                file_size=fl.get("file_size", 0),
-                created_at=created_at or datetime.datetime.utcnow()
-            )
-            db.add(new_file)
-        db.commit()
-
-        # Insert file parts
-        for fp in file_parts_raw:
-            new_part = FilePart(
-                id=fp.get("id"),
-                file_id=fp["file_id"],
-                telegram_message_id=fp["telegram_message_id"],
-                part_number=fp["part_number"]
-            )
-            db.add(new_part)
-        db.commit()
-
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Failed to restore database during import: {e}")
-        raise HTTPException(status_code=500, detail=f"Database restore failed: {e}")
-
-    # Restore credentials and application settings
-    creds = payload.get("credentials", {})
-    imported_bot_token = (creds.get("bot_token") or "").strip()
-    imported_target_chat = creds.get("target_chat_id")
-    imported_api_id = creds.get("api_id", 6)
-    imported_api_hash = creds.get("api_hash", "eb06d4abfb49dc3eeb1aeb98ae0f581e")
-
-    other_settings = payload.get("settings", {})
-    update_dict = {
-        "bot_token": imported_bot_token,
-        "target_chat_id": str(imported_target_chat) if imported_target_chat else "",
-        "api_id": imported_api_id,
-        "api_hash": imported_api_hash,
-    }
-    if "drive_enabled" in other_settings:
-        update_dict["drive_enabled"] = other_settings["drive_enabled"]
-    if "auto_cleanup_parts" in other_settings:
-        update_dict["auto_cleanup_parts"] = other_settings["auto_cleanup_parts"]
-
-    save_settings(update_dict)
-
-    # Re-apply credentials in memory
-    tu.set_telegram_credentials(
-        bot_token=imported_bot_token,
-        target_chat_id=imported_target_chat,
-        api_id=imported_api_id,
-        api_hash=imported_api_hash
-    )
-
-    # Attempt to reconnect Pyrogram client
-    client_reconnected = False
-    if imported_bot_token and imported_target_chat:
+    prepared = prepare_backup(payload)
+    async with bin_lock:
+        if api.connection_task is not None and not api.connection_task.done():
+            raise HTTPException(409, "Wait for Telegram connection setup to finish before restoring. No data was changed.")
         try:
-            await tu.init_client()
-            client_reconnected = True
-        except Exception as ce:
-            logger.warning(f"Could not reconnect Telegram client after import: {ce}")
+            settings = restore_catalog(db, prepared)
+        except HTTPException:
+            raise
+        except Exception:
+            # Never return database exception text, which can include backup values.
+            logger.error("Backup transaction failed and was rolled back.")
+            raise HTTPException(500, "Backup restore failed. Your previous catalog and settings were preserved. Please retry.") from None
+
+        # Persistent restore is complete. Detach the old channel before any await;
+        # a network failure must not turn a committed restore into a reported failure.
+        previous_client, tu.app = tu.app, None
+        tu.set_telegram_credentials(
+            settings['bot_token'], settings['target_chat_id'], settings['api_id'], settings['api_hash']
+        )
+        api.connection_status = "restoring"
+        api.connection_error = None
+        _last_known_status_cache.update(timestamp=0.0, data=None)
+        try:
+            if previous_client is not None and getattr(previous_client, "is_connected", False):
+                await asyncio.wait_for(previous_client.stop(), timeout=3.0)
+        except Exception:
+            logger.warning("Previous Telegram client could not be stopped after restore; it has been detached.")
+        finally:
+            api.connection_status = "uninitialized"
 
     return {
         "status": "success",
-        "message": f"Successfully restored {len(folders_raw)} folders and {len(files_raw)} files! Previous data was overwritten.",
-        "folders_restored": len(folders_raw),
-        "files_restored": len(files_raw),
-        "parts_restored": len(file_parts_raw),
-        "telegram_configured": bool(imported_bot_token and imported_target_chat),
-        "client_reconnected": client_reconnected
+        "message": f"Successfully restored {len(prepared['folders'])} folders and {len(prepared['files'])} files. Previous data was replaced safely.",
+        "folders_restored": len(prepared['folders']),
+        "files_restored": len(prepared['files']),
+        "parts_restored": len(prepared['file_parts']),
+        "telegram_configured": bool(settings['bot_token'] and settings['target_chat_id']),
+        "client_reconnected": False
     }
 
 # --- Drive Integration Endpoints ---
@@ -643,8 +499,8 @@ def get_drive_status():
             "content_free_mb": 0
         }
 
-    worker_url = get_worker_url()
     try:
+        worker_url = get_worker_url()
         resp = requests.get(f"{worker_url}/status", timeout=12.0)
         if resp.status_code == 200:
             data = resp.json()
@@ -732,8 +588,8 @@ def lifecycle_start_docker():
 
     for _ in range(8):
         try:
-            r = requests.get(f"{WORKER_FIXED_URL}/health", timeout=1.5)
-            if r.status_code == 200:
+            r = requests.get(f"{get_worker_url()}/health", timeout=1.5)
+            if r.status_code == 200 and r.json().get("service") == "clout-colab-worker":
                 save_settings({"drive_enabled": True})
                 return {"status": "docker_ready", "message": "Docker worker online"}
         except Exception:
@@ -757,15 +613,15 @@ def lifecycle_status():
 
     if container_running:
         try:
-            r = requests.get(f"{WORKER_FIXED_URL}/health", timeout=2.0)
-            if r.status_code == 200:
+            r = requests.get(f"{get_worker_url()}/health", timeout=2.0)
+            if r.status_code == 200 and r.json().get("service") == "clout-colab-worker":
                 worker_online = True
         except Exception:
             pass
 
         if worker_online:
             try:
-                r = requests.get(f"{WORKER_FIXED_URL}/status", timeout=8.0)
+                r = requests.get(f"{get_worker_url()}/status", timeout=8.0)
                 if r.status_code == 200:
                     d = r.json()
                     auth = d.get("authenticated", False)
@@ -860,197 +716,14 @@ def sanitize_transfer_error(err: Optional[str]) -> str:
 # --- Background Sync Helpers ---
 
 async def _poll_upload_job(job_id: str, db_factory):
-    worker_url = get_worker_url()
-    while True:
-        await asyncio.sleep(1.0)
-        try:
-            resp = requests.get(f"{worker_url}/jobs/{job_id}", timeout=3)
-            if resp.status_code != 200:
-                continue
-            info = resp.json()
-            status = info.get("status")
+    from .drive_completion import poll_upload
+    await poll_upload(job_id, db_factory, sys.modules[__name__])
 
-            with db_factory() as db:
-                job = db.query(TransferJob).filter(TransferJob.id == job_id).first()
-                if not job:
-                    break
-
-                job.status = status
-                job.transferred_bytes = info.get("transferred_bytes", job.transferred_bytes)
-                job.total_bytes = info.get("total_bytes", job.total_bytes)
-                job.current_part = info.get("current_part", job.current_part)
-                job.total_parts = info.get("total_parts", job.total_parts)
-
-                if status == "completed":
-                    require_active_folder(db, job.destination_folder_id)
-                    message_ids = info.get("message_ids", [])
-                    clean_filename = job.source_name
-
-                    # Preserve the previous version in Bin on replacement.
-                    if job.destination_folder_id is None:
-                        existing_file = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id.is_(None)).first()
-                    else:
-                        existing_file = db.query(File).filter(File.trashed_at.is_(None), File.filename == clean_filename, File.folder_id == job.destination_folder_id).first()
-                    
-                    if existing_file:
-                        move_to_bin(db, "file", existing_file.id)
-
-                    # Create the File in database
-                    new_file = File(
-                        filename=clean_filename,
-                        folder_id=job.destination_folder_id,
-                        file_size=job.total_bytes
-                    )
-                    db.add(new_file)
-                    db.commit()
-                    db.refresh(new_file)
-
-                    # Add file parts
-                    for i, msg_id in enumerate(message_ids):
-                        part = FilePart(
-                            file_id=new_file.id,
-                            telegram_message_id=msg_id,
-                            part_number=i + 1
-                        )
-                        db.add(part)
-
-                    job.file_id = new_file.id
-                    db.commit()
-                    break
-
-                elif status in ("failed", "cancelled"):
-                    job.error_message = sanitize_transfer_error(info.get("error"))
-                    db.commit()
-                    break
-
-                db.commit()
-
-        except Exception as e:
-            logger.error(f"Error polling upload job {job_id}: {e}")
 
 async def _poll_upload_folder_job(job_id: str, db_factory):
-    worker_url = get_worker_url()
-    while True:
-        await asyncio.sleep(1.0)
-        try:
-            resp = requests.get(f"{worker_url}/jobs/{job_id}", timeout=3)
-            if resp.status_code != 200:
-                continue
-            info = resp.json()
-            status = info.get("status")
+    from .drive_completion import poll_upload
+    await poll_upload(job_id, db_factory, sys.modules[__name__], folder=True)
 
-            with db_factory() as db:
-                job = db.query(TransferJob).filter(TransferJob.id == job_id).first()
-                if not job:
-                    break
-
-                job.status = status
-                job.transferred_bytes = info.get("transferred_bytes", job.transferred_bytes)
-                job.total_bytes = info.get("total_bytes", job.total_bytes)
-                job.current_part = info.get("completed_files", job.current_part)
-                job.total_parts = info.get("total_files", job.total_parts)
-
-                if status == "completed":
-                    require_active_folder(db, job.destination_folder_id)
-                    manifest = info.get("manifest", [])
-                    root_name = job.source_name or info.get("folder_name", "Imported Folder")
-                    dest_parent_id = job.destination_folder_id
-
-                    # Create or find root destination folder
-                    root_folder = db.query(Folder).filter(Folder.trashed_at.is_(None),
-                        Folder.name == root_name,
-                        Folder.parent_id == dest_parent_id
-                    ).first()
-                    if not root_folder:
-                        root_folder = Folder(name=root_name, parent_id=dest_parent_id)
-                        db.add(root_folder)
-                        db.commit()
-                        db.refresh(root_folder)
-
-                    root_folder_id = root_folder.id
-
-                    # Cache created folder paths: relative subpath -> folder.id
-                    folder_cache = {"": root_folder_id, ".": root_folder_id}
-
-                    def resolve_folder_id(dir_path: str) -> int:
-                        norm = dir_path.strip("/\\").replace("\\", "/")
-                        if not norm or norm == ".":
-                            return root_folder_id
-                        if norm in folder_cache:
-                            return folder_cache[norm]
-
-                        sub_parts = [p for p in norm.split("/") if p]
-                        cur_parent = root_folder_id
-                        accum = ""
-                        for part in sub_parts:
-                            accum = f"{accum}/{part}" if accum else part
-                            if accum in folder_cache:
-                                cur_parent = folder_cache[accum]
-                            else:
-                                existing = db.query(Folder).filter(Folder.trashed_at.is_(None),
-                                    Folder.name == part,
-                                    Folder.parent_id == cur_parent
-                                ).first()
-                                if not existing:
-                                    f_obj = Folder(name=part, parent_id=cur_parent)
-                                    db.add(f_obj)
-                                    db.commit()
-                                    db.refresh(f_obj)
-                                    cur_parent = f_obj.id
-                                else:
-                                    cur_parent = existing.id
-                                folder_cache[accum] = cur_parent
-                        return cur_parent
-
-                    # Insert files & file parts from manifest
-                    for item in manifest:
-                        rel_path = item.get("rel_path", "")
-                        fname = item.get("filename") or os.path.basename(rel_path)
-                        fsize = item.get("file_size", 0)
-                        message_ids = item.get("message_ids", [])
-                        dir_path = os.path.dirname(rel_path)
-
-                        target_fid = resolve_folder_id(dir_path)
-
-                        # Check for existing duplicate file in same folder
-                        existing_file = db.query(File).filter(File.trashed_at.is_(None),
-                            File.filename == fname,
-                            File.folder_id == target_fid
-                        ).first()
-                        if existing_file:
-                            move_to_bin(db, "file", existing_file.id)
-
-                        new_file = File(
-                            filename=fname,
-                            folder_id=target_fid,
-                            file_size=fsize
-                        )
-                        db.add(new_file)
-                        db.commit()
-                        db.refresh(new_file)
-
-                        for idx, mid in enumerate(message_ids):
-                            part = FilePart(
-                                file_id=new_file.id,
-                                telegram_message_id=mid,
-                                part_number=idx + 1
-                            )
-                            db.add(part)
-                        db.commit()
-
-                    job.status = "completed"
-                    db.commit()
-                    break
-
-                elif status in ("failed", "cancelled"):
-                    job.error_message = sanitize_transfer_error(info.get("error"))
-                    db.commit()
-                    break
-
-                db.commit()
-
-        except Exception as e:
-            logger.error(f"Error polling folder upload job {job_id}: {e}")
 
 async def _poll_download_job(job_id: str, db_factory):
     worker_url = get_worker_url()
@@ -1115,6 +788,10 @@ async def import_from_drive(
     worker_url = get_worker_url()
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     filename = req.custom_filename or os.path.basename(drive_path)
+
+    async with bin_lock:
+        replacements.create_stage(db, req.destination_folder_id, "files", [], name=filename,
+                                  replacements=req.replacements, stage_id=job_id, drive=True)
 
     job = TransferJob(
         id=job_id,
@@ -1190,6 +867,10 @@ async def import_folder_from_drive(
     worker_url = get_worker_url()
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     folder_name = req.custom_folder_name or os.path.basename(drive_folder_path.rstrip("/")) or "Imported Folder"
+
+    async with bin_lock:
+        replacements.create_stage(db, req.destination_folder_id, "folder", [], name=folder_name,
+                                  replacements=req.replacements, stage_id=job_id, drive=True)
 
     job = TransferJob(
         id=job_id,
@@ -1373,20 +1054,25 @@ def get_transfer_job(job_id: str, db: Session = Depends(get_db)):
     }
 
 @drive_router.post("/jobs/{job_id}/cancel")
-def cancel_transfer_job(job_id: str, db: Session = Depends(get_db)):
-    job = db.query(TransferJob).filter(TransferJob.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    worker_url = get_worker_url()
+async def cancel_transfer_job(job_id: str, db: Session = Depends(get_db)):
+    async with bin_lock:
+        db.rollback()
+        db.execute(text("BEGIN IMMEDIATE"))
+        job = db.get(TransferJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.status in ("completed", "failed", "cancelled"):
+            return {"status": job.status, "job_id": job_id}
+        job.status = "cancelling" if db.get(UploadStage, job_id) else "cancelled"
+        status = job.status
+        db.commit()
     try:
-        requests.post(f"{worker_url}/jobs/{job_id}/cancel", timeout=8)
+        await asyncio.to_thread(requests.post, f"{get_worker_url()}/jobs/{job_id}/cancel", timeout=8)
     except Exception:
-        pass
-
-    job.status = "cancelled"
-    db.commit()
-    return {"status": "cancelled", "job_id": job_id}
+        if status == "cancelling":
+            job.error_message = "Cancellation requested; waiting to confirm the worker stopped. Original items remain active."
+            db.commit()
+    return {"status": status, "job_id": job_id}
 
 @drive_router.post("/telegram/warmup")
 def warmup_drive_telegram():

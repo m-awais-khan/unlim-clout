@@ -13,6 +13,11 @@ if __name__ == '__main__':
     try:
         folder = fixture.folder('Sample project')
         fixture.file('notes.txt', folder)
+        nested = fixture.folder('Documents', folder)
+        fixture.file('nested-notes.txt', nested, messages=(401,))
+        fixture.folder('Empty nested folder', folder)
+        deleted_draft = fixture.file('Deleted draft.txt', folder, messages=(402,))
+        fixture.trash('file', deleted_draft)
         fixture.file('Keep this file.txt', messages=(201,))
         trashed = fixture.file('Restore this file.txt', messages=(301,))
         fixture.trash('file', trashed)

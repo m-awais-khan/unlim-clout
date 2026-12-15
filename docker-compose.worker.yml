@@ -1,12 +1,13 @@
 services:
   clout-colab-worker:
+    image: unlimclout-clout-colab-worker
     build:
       context: ./worker
       dockerfile: Dockerfile
     container_name: clout_colab_worker
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      - "127.0.0.1::8001"
     volumes:
       - clout_colab_auth:/root/.config/colab-cli
       - clout_worker_data:/app/data

@@ -52,7 +52,7 @@ def ensure_not_busy(db, folder_ids, file_ids):
         raise HTTPException(409, "An affected item has an active transfer. Finish or cancel it first.")
 
 
-def move_to_bin(db, kind, item_id):
+def move_to_bin(db, kind, item_id, *, commit=True):
     model = Folder if kind == "folder" else File
     item = db.get(model, item_id)
     if item is None:
@@ -68,7 +68,8 @@ def move_to_bin(db, kind, item_id):
     for entry in [*folders, *files]:
         if entry.trashed_at is None:
             entry.trashed_at, entry.trash_batch_id = now, batch
-    db.commit()
+    if commit:
+        db.commit()
     return {"status": "trashed"}
 
 
@@ -90,6 +91,17 @@ def bin_item(db, kind, item_id):
 
 
 def list_bin(db):
+    from .content_service import missing_file_ids
+    missing = missing_file_ids(db)
+    # Binned trees hide their descendant rows, so warn on the visible root too.
+    missing_folders = set()
+    parents = dict(db.query(Folder.id, Folder.parent_id).all())
+    for (folder_id,) in db.query(File.folder_id).filter(File.id.in_(missing)).distinct():
+        seen = set()
+        while folder_id is not None and folder_id not in seen:
+            seen.add(folder_id)
+            missing_folders.add(folder_id)
+            folder_id = parents.get(folder_id)
     result = []
     for kind, model in (("folder", Folder), ("file", File)):
         for item in db.query(model).filter(model.trashed_at.isnot(None)):
@@ -104,6 +116,7 @@ def list_bin(db):
                 "trashed_at": item.trashed_at.isoformat() + "Z",
                 "original_location": parent.name if parent else "My Clout",
                 "restore_to_root": parent_id is not None and (parent is None or parent.trashed_at is not None),
+                "content_status": 'missing' if item.id in (missing if kind == 'file' else missing_folders) else 'unknown',
             })
     return {"items": sorted(result, key=lambda row: row["trashed_at"], reverse=True)}
 
@@ -151,6 +164,10 @@ async def permanently_delete(db, kind, item_id):
     if messages:
         try:
             await tu.delete_messages_from_telegram(messages, strict=True)
+        except tu.TelegramConnectionRequiredError as exc:
+            raise HTTPException(503, "You're offline or Telegram is unavailable. Connect to Telegram first, then confirm deletion again. The item has not been deleted. No automatic retry will run.") from exc
+        except tu.TelegramDeletionUncertainError as exc:
+            raise HTTPException(502, "Telegram did not confirm deletion. Catalog records remain in Bin, but some remote data may already have been deleted. No automatic retry will run; check the items before confirming again.") from exc
         except Exception as exc:
             # Keep catalog references for retry instead of losing track of data.
             raise HTTPException(502, "Telegram deletion failed. The item remains in the Bin; reconnect and retry.") from exc

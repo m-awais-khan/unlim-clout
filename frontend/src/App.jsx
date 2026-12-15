@@ -1,7 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
-import { API_BASE } from './constants';
+import { API_BASE, downloadUrl } from './constants';
 import { formatSize, formatDate } from './utils/formatters';
+import { fileClipboardShortcut, pasteFileClipboard } from './utils/fileClipboard';
+import { replacementPlan, publishReplacement, discardReplacement } from './utils/replacementUpload';
+import UnfinishedUploads from './components/UnfinishedUploads';
 
 import Header from './components/Header';
 import Sidebar from './components/Sidebar';
@@ -54,7 +57,9 @@ function App() {
   const [activeRowMenu, setActiveRowMenu] = useState(null);
   const [mainContextMenu, setMainContextMenu] = useState(null); // { x: number, y: number } | null
   const [itemContextMenu, setItemContextMenu] = useState(null); // { x: number, y: number, type: 'folder' | 'file', item: object } | null
-  const [clipboard, setClipboard] = useState([]); // Array of { type, item }
+  const [clipboard, setClipboard] = useState([]); // Array of { type, item, operation: 'copy' | 'cut' }
+  const clipboardRef = useRef([]);
+  const pasteInProgressRef = useRef(false);
   const [toastMessage, setToastMessage] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [showNewDropdown, setShowNewDropdown] = useState(false);
@@ -127,7 +132,7 @@ function App() {
 
   const isDriveTransferActive = Boolean(
     activeDriveJob &&
-    ['pending', 'started', 'connecting', 'transferring', 'merging'].includes(activeDriveJob.status)
+    !['completed', 'failed', 'cancelled'].includes(activeDriveJob.status)
   );
   const isDriveTransferDisabled = Boolean(downloading || uploading || isDriveTransferActive);
 
@@ -325,18 +330,8 @@ function App() {
     setDriveEnabled(false);
   }, []);
 
-  // Gracefully notify backend to terminate when window closes
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      try {
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon(`${API_BASE}/system/shutdown`);
-        }
-      } catch (_) {}
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []);
+  // The owning launcher manages backend lifetime. Reloading/closing a browser
+  // tab must not terminate a backend still used by another tab.
 
   const handleUploadFromDrive = () => {
     if (isDriveTransferDisabled) {
@@ -414,7 +409,7 @@ function App() {
     }, 1200);
   };
 
-  const executeDriveImport = async (fileObj) => {
+  const executeDriveImport = async (fileObj, existingItems = [], destination = currentFolderIdRef.current) => {
     if (isDriveTransferDisabled) {
       showToast("A transfer is already in progress. Concurrent transfers are coming soon!");
       return;
@@ -424,8 +419,9 @@ function App() {
       const targetPath = fileObj.full_path || (fileObj.path ? `/content/drive/MyDrive/${fileObj.path.replace(/^\//, '')}` : fileObj.name);
       const res = await axios.post(`${API_BASE}/drive/upload`, {
         drive_file_path: targetPath,
-        destination_folder_id: currentFolderIdRef.current,
-        custom_filename: fileObj.name
+        destination_folder_id: destination,
+        custom_filename: fileObj.name,
+        replacements: existingItems.map(item => ({ type: 'file', id: item.id }))
       });
       if (res.data && res.data.job_id) {
         setActiveDriveJob({
@@ -449,13 +445,24 @@ function App() {
     }
   };
 
-  const executeDriveFolderImport = async (folderObj) => {
+  const executeDriveFolderImport = async (folderObj, existingItems = null, destination = currentFolderIdRef.current) => {
     if (isDriveTransferDisabled) {
       showToast("A transfer is already in progress. Concurrent transfers are coming soon!");
       return;
     }
     try {
       const folderName = (typeof folderObj === 'object' ? folderObj.name : folderObj) || 'Imported Folder';
+      if (existingItems === null) {
+        const url = destination ? `${API_BASE}/folders/${destination}` : `${API_BASE}/folders`;
+        const contents = (await axios.get(url)).data;
+        const match = contents.folders.find(folder => folder.name.toLowerCase() === folderName.toLowerCase());
+        if (match) {
+          setReplaceModal({ open: true, type: 'folder', name: folderName, existingItems: [match],
+            uploadSource: 'drive', driveFileToImport: folderObj, destinationFolderId: destination });
+          return;
+        }
+        existingItems = [];
+      }
       const rawPath = typeof folderObj === 'object' ? (folderObj.path || folderObj.name) : folderObj;
       const cleanRel = (rawPath || '').replace(/^(\/content\/drive\/MyDrive\/|\/content\/drive\/|MyDrive\/|\/)/g, '');
       const targetPath = `/content/drive/MyDrive/${cleanRel}`;
@@ -463,8 +470,9 @@ function App() {
       showToast(`Initiating Drive folder transfer for "${folderName}"...`);
       const res = await axios.post(`${API_BASE}/drive/import-folder`, {
         drive_folder_path: targetPath,
-        destination_folder_id: currentFolderIdRef.current,
-        custom_folder_name: folderName
+        destination_folder_id: destination,
+        custom_folder_name: folderName,
+        replacements: existingItems.map(item => ({ type: 'folder', id: item.id }))
       });
       if (res.data && res.data.job_id) {
         setActiveDriveJob({
@@ -493,10 +501,11 @@ function App() {
 
   const handleConfirmDriveImport = async (fileObj) => {
     if (!fileObj || !fileObj.name) return;
+    const destination = currentFolderIdRef.current;
 
     // Check for collision with existing items in the destination folder
     try {
-      const url = currentFolderIdRef.current ? `${API_BASE}/folders/${currentFolderIdRef.current}` : `${API_BASE}/folders`;
+      const url = destination ? `${API_BASE}/folders/${destination}` : `${API_BASE}/folders`;
       const freshRes = await axios.get(url);
       const currentFiles = freshRes.data.files || [];
 
@@ -509,15 +518,18 @@ function App() {
           existingItems: [match],
           filesToUpload: null,
           uploadSource: 'drive',
-          driveFileToImport: fileObj
+          driveFileToImport: fileObj,
+          destinationFolderId: destination
         });
         return;
       }
     } catch (err) {
       console.error("Error checking Drive file collisions:", err);
+      showToast('Could not check the destination. Please retry.');
+      return;
     }
 
-    executeDriveImport(fileObj);
+    executeDriveImport(fileObj, [], destination);
   };
 
   const handleConfirmDriveExport = async (folderPath) => {
@@ -557,9 +569,10 @@ function App() {
     setShowCancelDriveModal(false);
     if (activeDriveJob?.id) {
       try {
-        await axios.post(`${API_BASE}/drive/jobs/${activeDriveJob.id}/cancel`);
-        setActiveDriveJob(prev => prev ? { ...prev, status: 'cancelled' } : null);
-        showToast("Drive transfer cancelled");
+        const response = await axios.post(`${API_BASE}/drive/jobs/${activeDriveJob.id}/cancel`);
+        setActiveDriveJob(prev => prev ? { ...prev, status: response.data.status } : null);
+        showToast(response.data.status === 'completed' ? 'The transfer already completed.'
+          : response.data.status === 'cancelling' ? 'Cancellation requested. Waiting for the worker and cleanup.' : 'Drive transfer cancelled');
       } catch (err) {
         console.error("Error cancelling drive job:", err);
       }
@@ -899,7 +912,7 @@ function App() {
   };
 
   const handleConfirmReplace = async () => {
-    const { existingItems, filesToUpload, type, uploadSource, driveFileToImport } = replaceModal;
+    const { existingItems, filesToUpload, type, uploadSource, driveFileToImport, destinationFolderId } = replaceModal;
     setReplaceModal({
       open: false,
       type: 'folder',
@@ -910,34 +923,17 @@ function App() {
       driveFileToImport: null
     });
 
-    // Delete existing items before proceeding with upload
-    try {
-      if (existingItems && existingItems.length > 0) {
-        for (const item of existingItems) {
-          if (type === 'folder') {
-            await axios.delete(`${API_BASE}/folders/${item.id}`);
-          } else {
-            await axios.delete(`${API_BASE}/files/${item.id}`);
-          }
-        }
-        await fetchContents(currentFolderIdRef.current);
-        await fetchStorage();
-      }
-    } catch (err) {
-      console.error("Error moving existing item to Bin for replacement:", err);
-      showToast(err.response?.data?.detail || "Could not move the existing item to Bin. Upload stopped.");
-      return;
-    }
-
     if (uploadSource === 'drive' && driveFileToImport) {
-      executeDriveImport(driveFileToImport);
+      if (type === 'folder') executeDriveFolderImport(driveFileToImport, existingItems, destinationFolderId);
+      else executeDriveImport(driveFileToImport, existingItems, destinationFolderId);
     } else if (filesToUpload && filesToUpload.length > 0) {
-      executeUpload(filesToUpload);
+      executeUpload(filesToUpload, { type, existingItems }, destinationFolderId);
     }
   };
 
   const handleFileUpload = async (event) => {
     const files = Array.from(event.target?.files || []);
+    const destination = currentFolderIdRef.current;
     if (event.target) {
       event.target.value = '';
     }
@@ -964,7 +960,7 @@ function App() {
 
     // Check for collision with existing items in the current folder
     try {
-      const url = currentFolderIdRef.current ? `${API_BASE}/folders/${currentFolderIdRef.current}` : `${API_BASE}/folders`;
+      const url = destination ? `${API_BASE}/folders/${destination}` : `${API_BASE}/folders`;
       const freshRes = await axios.get(url);
       const currentFolders = freshRes.data.folders || [];
       const currentFiles = freshRes.data.files || [];
@@ -978,7 +974,8 @@ function App() {
             type: 'folder',
             name: rootFolderName,
             existingItems: [existingFolder],
-            filesToUpload: files
+            filesToUpload: files,
+            destinationFolderId: destination
           });
           return;
         }
@@ -996,26 +993,43 @@ function App() {
             type: 'file',
             name: duplicateFiles[0].filename + (duplicateFiles.length > 1 ? ` and ${duplicateFiles.length - 1} other file(s)` : ''),
             existingItems: duplicateFiles,
-            filesToUpload: files
+            filesToUpload: files,
+            destinationFolderId: destination
           });
           return;
         }
       }
     } catch (err) {
       console.error("Error checking folder/file collisions:", err);
+      showToast('Could not check the destination. Please retry.');
+      return;
     }
 
-    executeUpload(files);
+    executeUpload(files, null, destination);
   };
 
-  const executeUpload = async (files) => {
+  const executeUpload = async (files, replacement = null, targetFolderId = currentFolderIdRef.current) => {
+    let stageId = null;
+    let replacementUnknown = false;
+    if (replacement) {
+      setUploading(true);
+      try {
+        const res = await axios.post(`${API_BASE}/uploads/staged`,
+          replacementPlan(files, targetFolderId, replacement.type, replacement.existingItems));
+        stageId = res.data.stage_id;
+      } catch (error) {
+        setUploading(false);
+        showToast(error.response?.data?.detail || 'Could not start replacement. Original items were preserved.');
+        return;
+      }
+    }
     cancelUploadRef.current = false;
     setUploading(true);
     setUploadComplete(false);
     setUploadCancelled(false);
     setUploadWidgetOpen(true);
     setUploadMinimized(false);
-    setUploadTargetFolderId(currentFolderIdRef.current);
+    setUploadTargetFolderId(targetFolderId);
     setUploadTargetBreadcrumbs([...breadcrumbs]);
     setUploadedFolderId(null);
     setUploadedFolder(null);
@@ -1033,7 +1047,7 @@ function App() {
     setOverallProgress(3);
 
     // If uploading a folder, instantly show it in the UI and create it on the backend immediately!
-    if (hasRelativePath) {
+    if (hasRelativePath && !stageId) {
       const rootFolderName = files[0].webkitRelativePath.split('/')[0];
       if (rootFolderName) {
         // Instantly display the folder in UI with zero delay (optimistic update)
@@ -1046,7 +1060,7 @@ function App() {
               {
                 id: 'temp-' + Date.now(),
                 name: rootFolderName,
-                parent_id: currentFolderIdRef.current,
+                parent_id: targetFolderId,
                 created_at: new Date().toISOString()
               }
             ]
@@ -1057,7 +1071,7 @@ function App() {
         try {
           const res = await axios.post(`${API_BASE}/folders`, {
             name: rootFolderName,
-            parent_id: currentFolderIdRef.current
+            parent_id: targetFolderId
           });
           if (res.data && res.data.id) {
             setUploadedFolderId(res.data.id);
@@ -1089,13 +1103,14 @@ function App() {
 
       const formData = new FormData();
       formData.append('file', file, file.name);
-      if (currentFolderIdRef.current) {
-        formData.append('folder_id', currentFolderIdRef.current);
+      if (targetFolderId) {
+        formData.append('folder_id', targetFolderId);
       }
       formData.append('upload_id', uploadId);
       if (relativePath) {
         formData.append('relative_path', relativePath);
       }
+      if (stageId) formData.append('path', relativePath || file.name);
 
       const progressInterval = setInterval(async () => {
         try {
@@ -1141,7 +1156,7 @@ function App() {
 
       abortControllerRef.current = new AbortController();
       try {
-        await axios.post(`${API_BASE}/upload`, formData, {
+        await axios.post(stageId ? `${API_BASE}/uploads/staged/${stageId}/files` : `${API_BASE}/upload`, formData, {
           headers: { 'Content-Type': 'multipart/form-data' },
           signal: abortControllerRef.current.signal
         });
@@ -1157,15 +1172,52 @@ function App() {
         if (!axios.isCancel(error) && error.name !== 'CanceledError' && error.response?.status !== 499) {
           console.error(`Error uploading file ${file.name}:`, error);
           failedUploads++;
+          if (stageId) showToast(error.response?.data?.detail || 'Replacement upload failed. Original items were preserved.');
         }
+        if (stageId) break;
       } finally {
         clearInterval(progressInterval);
       }
     }
 
+    if (stageId) {
+      let published = null;
+      let publicationAttempted = false;
+      try {
+        if (!cancelUploadRef.current && successfulUploads === files.length && !failedUploads) {
+          setTimeLeftText('Verifying and saving replacement...');
+          publicationAttempted = true;
+          published = await publishReplacement(axios, API_BASE, stageId);
+        }
+      } catch (error) {
+        replacementUnknown = Boolean(error.replacementOutcomeUnknown);
+        showToast(error.response?.data?.detail || error.message || 'Could not save replacement. Original items were preserved.');
+      }
+      if (!published) {
+        try {
+          const cleanup = await discardReplacement(axios, API_BASE, stageId);
+          if (cleanup.status === 'published') published = cleanup.result;
+          replacementUnknown = false;
+        } catch (error) {
+          replacementUnknown = replacementUnknown || (publicationAttempted && !error.response);
+          showToast(error.response?.data?.detail || `Could not confirm the outcome or cleanup. Reconnect and refresh. Upload reference: ${stageId}.`);
+        }
+      }
+      if (published) {
+        cancelUploadRef.current = false;
+        successfulUploads = files.length;
+        setUploadedFolderId(published.folder_id);
+      } else {
+        successfulUploads = 0;
+      }
+      fetchStorage();
+    }
     setUploading(false);
     activeUploadIdRef.current = null;
-    if (cancelUploadRef.current) {
+    if (replacementUnknown) {
+      setUploadCancelled(true);
+      setTimeLeftText('Upload status unknown');
+    } else if (cancelUploadRef.current) {
       setUploadCancelled(true);
       setTimeLeftText('Upload cancelled');
     } else if (successfulUploads > 0) {
@@ -1176,8 +1228,7 @@ function App() {
         const rootFolderName = files[0].webkitRelativePath.split('/')[0];
         try {
           const allRes = await axios.get(`${API_BASE}/all-folders`);
-          const match = allRes.data.find(f => f.name === rootFolderName && f.parent_id === currentFolderIdRef.current)
-            || allRes.data.find(f => f.name === rootFolderName);
+          const match = allRes.data.find(f => f.name === rootFolderName && f.parent_id === targetFolderId);
           if (match) {
             setUploadedFolderId(match.id);
             setUploadedFolder(match);
@@ -1187,7 +1238,7 @@ function App() {
     } else {
       // If 0 files succeeded, do NOT mark complete!
       setUploadCancelled(true);
-      setTimeLeftText('Upload failed');
+      setTimeLeftText(replacementUnknown ? 'Upload status unknown' : 'Upload failed');
     }
     fetchContents(currentFolderIdRef.current);
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -1429,6 +1480,8 @@ function App() {
             const failMsg = typeof data.error === 'string' ? data.error : 'Download failed';
             setDownloadTimeLeftText(failMsg);
             showToast(failMsg);
+            fetchContents(currentFolderIdRef.current);
+            setBinRefreshKey(key => key + 1);
             return;
           }
 
@@ -1447,11 +1500,13 @@ function App() {
             setDownloadComplete(true);
             setShowCancelDownloadModal(false);
             setDownloadTimeLeftText('');
+            fetchContents(currentFolderIdRef.current);
+            setBinRefreshKey(key => key + 1);
 
             // Automatically trigger the native browser download without opening any blank tabs!
-            const downloadUrl = `${API_BASE}/download/file/${downloadId}`;
+            const fileDownloadUrl = downloadUrl(downloadId);
             const link = document.createElement('a');
-            link.href = downloadUrl;
+            link.href = fileDownloadUrl;
             link.setAttribute('download', file.filename || 'download');
             link.style.display = 'none';
             document.body.appendChild(link);
@@ -1549,14 +1604,15 @@ function App() {
     });
   };
 
-  const handleMakeCopy = async (file) => {
+  const handleMakeCopy = async (item, type = 'file') => {
     try {
-      const res = await axios.post(`${API_BASE}/files/${file.id}/copy`);
+      const kind = type === 'folder' ? 'folders' : 'files';
+      const res = await axios.post(`${API_BASE}/${kind}/${item.id}/copy`);
       fetchContents(currentFolderIdRef.current);
       fetchStorage();
-      showToast(`Created "${res.data.filename}"`);
+      showToast(`Created "${res.data.filename ?? res.data.name}"`);
     } catch (error) {
-      console.error("Error copying file:", error);
+      console.error("Error copying item:", error);
       showToast(error.response?.data?.detail || "Failed to make a copy");
     }
   };
@@ -1649,54 +1705,39 @@ function App() {
     });
   };
 
+  const updateClipboard = (items) => {
+    clipboardRef.current = items;
+    setClipboard(items);
+  };
+
   const handleCut = (itemsToCut) => {
-    setClipboard(itemsToCut);
-    showToast(`Cut ${itemsToCut.length} items`);
+    updateClipboard(itemsToCut.map(entry => ({ ...entry, operation: 'cut' })));
+    showToast(`Ready to move ${itemsToCut.length} ${itemsToCut.length === 1 ? 'item' : 'items'}. Open the destination folder and click Paste or press Ctrl+V.`);
+  };
+
+  const handleCopy = (itemsToCopy) => {
+    updateClipboard(itemsToCopy.map(entry => ({ ...entry, operation: 'copy' })));
+    showToast(`Copied ${itemsToCopy.length} items. Open a folder and paste.`);
   };
 
   const handlePaste = async () => {
-    if (clipboard.length === 0) return;
-
+    const entries = clipboardRef.current;
+    if (!entries.length || pasteInProgressRef.current || showBinRef.current) return;
+    pasteInProgressRef.current = true;
     const targetFolderId = currentFolderIdRef.current;
-
-    // Check if any item is being pasted into the same location or already exists here
-    const alreadyExists = clipboard.some(c => {
-      if (c.type === 'file') {
-        const currentLoc = c.item.folder_id ?? null;
-        const targetLoc = targetFolderId ?? null;
-        const isSameLocation = currentLoc === targetLoc;
-        const nameConflict = contents.files.some(f => f.filename === c.item.filename);
-        return isSameLocation || nameConflict;
-      } else {
-        const currentLoc = c.item.parent_id ?? null;
-        const targetLoc = targetFolderId ?? null;
-        const isSameLocation = currentLoc === targetLoc;
-        const nameConflict = contents.folders.some(f => f.name === c.item.name);
-        return isSameLocation || nameConflict;
-      }
-    });
-
-    if (alreadyExists) {
-      showToast("The file or folder already exists in this location.");
-      setClipboard([]);
-      return;
-    }
-
+    const isCopy = entries[0].operation === 'copy';
     let successCount = 0;
     try {
-      await Promise.all(clipboard.map(async (c) => {
-        const endpoint = c.type === 'file' ? `/files/${c.item.id}/move` : `/folders/${c.item.id}/move`;
-        await axios.put(`${API_BASE}${endpoint}`, { new_folder_id: targetFolderId });
-        successCount++;
-      }));
-      showToast(`Moved ${successCount} items`);
-    } catch (error) {
-      console.error("Error moving item:", error);
-      const msg = error.response?.data?.detail || "The file or folder already exists in this location.";
-      showToast(msg);
+      const outcome = await pasteFileClipboard(entries, targetFolderId, axios, API_BASE);
+      successCount = outcome.successCount;
+      const { failures, firstError } = outcome;
+      if (!isCopy && clipboardRef.current === entries) updateClipboard(failures);
+      const result = `${isCopy ? 'Copied' : 'Moved'} ${successCount} items`;
+      showToast(failures.length ? `${result}; ${failures.length} failed. ${firstError}` : result);
     } finally {
-      setClipboard([]);
-      fetchContents(targetFolderId);
+      pasteInProgressRef.current = false;
+      if (!showBinRef.current && currentFolderIdRef.current === targetFolderId) fetchContents(targetFolderId);
+      if (isCopy && successCount) fetchStorage();
     }
   };
 
@@ -1733,15 +1774,15 @@ function App() {
 
       if (isInsideModal || isAnyModalOpen) return;
 
-      // Ctrl+X (Cut)
-      if (e.ctrlKey && e.key.toLowerCase() === 'x') {
-        if (selectedItems.length > 0) {
-          handleCut(selectedItems);
+      // Keep text/OS clipboard shortcuts untouched outside file selections.
+      const shortcut = fileClipboardShortcut(e, selectedItems.length > 0, clipboardRef.current.length > 0);
+      if (shortcut) {
+        e.preventDefault();
+        if (!e.repeat) {
+          if (shortcut === 'paste') handlePaste();
+          else (shortcut === 'copy' ? handleCopy : handleCut)(selectedItems);
         }
-      }
-      // Ctrl+V (Paste)
-      if (e.ctrlKey && e.key.toLowerCase() === 'v') {
-        handlePaste();
+        return;
       }
       // Delete (Delete key)
       if (e.key === 'Delete') {
@@ -1974,7 +2015,8 @@ function App() {
             setMainContextMenu({ x, y });
           }}
         >
-          {showBin ? <BinView refreshKey={binRefreshKey} onChanged={() => {
+          <UnfinishedUploads busy={uploading || isDriveTransferDisabled} />
+          {showBin ? <BinView refreshKey={binRefreshKey} connectionStatus={connectionStatus} telegramConfigured={telegramConfigured} onConnectTelegram={handleRetryTelegram} onChanged={() => {
             fetchStorage();
             fetchContents(currentFolderIdRef.current);
           }} /> : <>
@@ -2027,6 +2069,7 @@ function App() {
             {/* List or Grid View */}
             {viewMode === 'list' ? (
               <TableView
+                onContentChecked={() => fetchContents(currentFolderIdRef.current)}
                 isLoading={isLoading}
                 sortedFolders={sortedFolders}
                 sortedFiles={sortedFiles}
@@ -2065,6 +2108,7 @@ function App() {
               />
             ) : (
               <GridView
+                onContentChecked={() => fetchContents(currentFolderIdRef.current)}
                 isLoading={isLoading}
                 sortedFolders={sortedFolders}
                 sortedFiles={sortedFiles}
@@ -2293,6 +2337,12 @@ function App() {
           axios.post(`${API_BASE}/connection/start`).catch(() => {});
         }}
         onDataRestored={() => {
+          // The restored catalog may reuse IDs for entirely different items.
+          updateClipboard([]);
+          setSelectedItems([]);
+          setActiveRowMenu(null);
+          setItemContextMenu(null);
+          setMainContextMenu(null);
           setShowBin(false);
           showBinRef.current = false;
           setCurrentFolderId(null);

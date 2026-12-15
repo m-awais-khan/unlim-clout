@@ -62,6 +62,8 @@ export default function DriveTransferWidget({
     if (isCompleted) return isFolder ? 'Folder transfer complete' : 'Transfer complete';
     if (isCancelled) return 'Transfer cancelled';
     if (isFailed) return `Transfer failed: ${formatErrorMessage(job.error_message)}`;
+    if (job.status === 'verifying') return 'Verifying uploaded files before saving...';
+    if (job.status === 'cancelling') return job.error_message || 'Waiting for the worker to stop and clean up...';
 
     if (isFolder) {
       if (job.status === 'pending') return 'Queuing folder transfer in Colab...';

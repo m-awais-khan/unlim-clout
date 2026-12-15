@@ -1,8 +1,35 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, DateTime
+from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, JSON
 from sqlalchemy.orm import relationship, declarative_base
 import datetime
 
 Base = declarative_base()
+
+
+class MissingRemotePart(Base):
+    """Local observations, scoped to a bot/channel; never delete catalog entries."""
+    __tablename__ = "missing_remote_parts"
+
+    scope = Column(String, primary_key=True)
+    message_id = Column(Integer, primary_key=True)
+
+
+class ApplicationSettings(Base):
+    __tablename__ = "application_settings"
+
+    id = Column(Integer, primary_key=True)
+    values = Column(JSON, nullable=False)
+
+
+class UploadStage(Base):
+    """Private upload receipts; never part of the browsable file catalog."""
+    __tablename__ = "upload_stages"
+
+    id = Column(String, primary_key=True)
+    status = Column(String, nullable=False, default="pending")
+    plan = Column(JSON, nullable=False)
+    receipts = Column(JSON, nullable=False, default=list)
+    result = Column(JSON, nullable=True)
+    error = Column(String, nullable=True)
 
 class Folder(Base):
     __tablename__ = "folders"

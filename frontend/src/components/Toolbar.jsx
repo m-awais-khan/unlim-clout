@@ -7,6 +7,7 @@ import {
   Folder as FolderIcon,
   Download,
   FolderInput,
+  ClipboardPaste,
   Trash2,
   Link2,
   MoreVertical,
@@ -50,6 +51,7 @@ export default function Toolbar({
   isDriveTransferDisabled = false
 }) {
   const [showEllipsisDropdown, setShowEllipsisDropdown] = useState(false);
+  const [pasting, setPasting] = useState(false);
   const ellipsisMenuRef = useRef(null);
 
   useEffect(() => {
@@ -390,7 +392,7 @@ export default function Toolbar({
               <span>Ask Gemini</span>
             </button>
 
-            {/* Action Icons (Visual only for now, functionality to be added one by one later) */}
+            {/* Selection actions */}
             <button
               onClick={(e) => e.stopPropagation()}
               className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[#3C4043] text-[#C4C7C5] hover:text-[#E8EAED] transition-colors cursor-pointer"
@@ -425,8 +427,12 @@ export default function Toolbar({
             </button>
 
             <button
-              onClick={(e) => e.stopPropagation()}
-              className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[#3C4043] text-[#C4C7C5] hover:text-[#E8EAED] transition-colors cursor-pointer"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (handleCut) handleCut(selectedItems);
+              }}
+              disabled={!handleCut}
+              className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[#3C4043] text-[#C4C7C5] hover:text-[#E8EAED] transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-default"
               title="Move"
             >
               <FolderInput size={18} />
@@ -488,6 +494,27 @@ export default function Toolbar({
               Created <ChevronDown size={16} />
             </button>
           </div>
+        )}
+        {clipboard.length > 0 && (
+          <button
+            type="button"
+            onClick={async (e) => {
+              e.stopPropagation();
+              if (pasting || !handlePaste) return;
+              setPasting(true);
+              try {
+                await handlePaste();
+              } finally {
+                setPasting(false);
+              }
+            }}
+            disabled={pasting || !handlePaste}
+            title="Paste into this folder (Ctrl+V)"
+            className="ml-3 inline-flex shrink-0 items-center gap-2 rounded-full px-3 py-2 text-sm text-[#A8C7FA] hover:bg-[#3C4043] transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-default"
+          >
+            <ClipboardPaste size={16} />
+            {pasting ? 'Pasting...' : 'Paste'}
+          </button>
         )}
       </div>
     </>

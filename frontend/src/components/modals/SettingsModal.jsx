@@ -223,7 +223,7 @@ export default function SettingsModal({
   };
 
   const handleConfirmRestore = async () => {
-    if (!pendingRestoreData) return;
+    if (!pendingRestoreData || backupLoading) return;
     setBackupLoading(true);
     setBackupMsg(null);
     try {
@@ -262,7 +262,7 @@ export default function SettingsModal({
     <>
       <div
         className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-[2px] select-none p-4 animate-in fade-in duration-200"
-        onClick={onClose}
+        onClick={() => { if (!backupLoading) onClose(); }}
       >
         <div
           className="bg-[#1e1f20] border border-[#444746] rounded-[24px] p-6 w-[580px] max-w-[94vw] max-h-[92vh] shadow-2xl relative text-[#E8EAED] flex flex-col overflow-hidden"
@@ -281,6 +281,7 @@ export default function SettingsModal({
             </div>
             <button
               onClick={onClose}
+              disabled={backupLoading}
               className="p-1.5 rounded-full hover:bg-[#333538] text-[#C4C7C5] transition-colors cursor-pointer"
               title="Close"
             >
@@ -381,7 +382,7 @@ export default function SettingsModal({
                     type="text"
                     value={targetChatId}
                     onChange={(e) => setTargetChatId(e.target.value)}
-                    placeholder="e.g. -1002944096759"
+                    placeholder="e.g. -1001234567890"
                     className="bg-[#1e1f20] border border-[#444746] focus:border-[#A8C7FA] text-[#E8EAED] px-3 py-2 rounded-xl text-[12px] font-mono outline-none transition-colors flex-1"
                   />
                   <button
@@ -534,11 +535,12 @@ export default function SettingsModal({
 
               <div className="bg-[#1e1f20] border border-[#333538] rounded-xl p-3 flex flex-col gap-3">
                 <div className="text-[12px] text-[#C4C7C5] leading-relaxed">
-                  Export your full file catalog (folders, multi-part chunks, file sizes) and linked channel credentials into an integrity-verified <code className="text-[#A8C7FA]">.clout</code> file. Restoring will overwrite existing data and reconnect your channel.
+                  Export your full file catalog (folders, multi-part chunks, file sizes) and linked channel credentials into an integrity-verified <code className="text-[#A8C7FA]">.clout</code> file. Restore replaces the catalog and credentials together. A failed import keeps your current data and settings.
                 </div>
 
                 {backupMsg && (
                   <div
+                    role={backupMsg.type === 'error' ? 'alert' : 'status'}
                     className={`text-[11px] px-3 py-1.5 rounded-lg leading-snug flex items-center gap-1.5 ${
                       backupMsg.type === 'success'
                         ? 'bg-[#0E3A24] text-[#81C995] border border-[#34A853]/40'
@@ -586,22 +588,24 @@ export default function SettingsModal({
           {/* Custom Overwrite & Restore Confirmation Dialog */}
           {showRestoreConfirm && (
             <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 backdrop-blur-[2px] p-4">
-              <div className="bg-[#282A2C] border border-[#444746] rounded-[28px] p-6 w-[430px] max-w-full shadow-2xl text-[#E8EAED] flex flex-col gap-4 animate-in fade-in zoom-in-95 duration-150">
+              <div role="dialog" aria-modal="true" aria-labelledby="restore-confirm-title" className="bg-[#282A2C] border border-[#444746] rounded-[28px] p-6 w-[430px] max-w-full shadow-2xl text-[#E8EAED] flex flex-col gap-4 animate-in fade-in zoom-in-95 duration-150">
                 <div className="flex items-center gap-3">
                   <div className="p-2.5 rounded-2xl bg-[#5C1D1D] text-[#F28B82]">
                     <AlertTriangle size={22} />
                   </div>
                   <div>
-                    <h3 className="text-[17px] font-medium text-[#E3E3E3]">Overwrite & Restore?</h3>
+                    <h3 id="restore-confirm-title" className="text-[17px] font-medium text-[#E3E3E3]">Overwrite & Restore?</h3>
                     <p className="text-[12px] text-[#F28B82]">Complete Database Overwrite</p>
                   </div>
                 </div>
                 <p className="text-[13px] text-[#C4C7C5] leading-relaxed">
                   Importing this backup will completely <strong>overwrite and replace</strong> all current files, folders, and Telegram credentials with the imported backup data. This action cannot be undone.
                 </p>
+                {backupMsg?.type === 'error' && <p role="alert" className="text-sm text-[#F28B82]">{backupMsg.text}</p>}
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button
                     type="button"
+                    disabled={backupLoading}
                     onClick={() => {
                       setShowRestoreConfirm(false);
                       setPendingRestoreData(null);
@@ -629,6 +633,7 @@ export default function SettingsModal({
             <button
               type="button"
               onClick={onClose}
+              disabled={backupLoading}
               className="cursor-pointer px-5 py-2 bg-[#333538] hover:bg-[#444746] text-[#E8EAED] rounded-full text-[13px] font-medium transition-colors"
             >
               Close

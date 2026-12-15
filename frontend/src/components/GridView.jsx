@@ -8,6 +8,7 @@ import {
   Scissors
 } from 'lucide-react';
 import FileIcon from './FileIcon';
+import ContentWarning from './ContentWarning';
 import ItemActionMenu from './ItemActionMenu';
 import { formatSize, formatDate, formatDateTime } from '../utils/formatters';
 
@@ -128,6 +129,7 @@ export default function GridView({
   handleNavigate,
   downloading = false,
   handleDownload,
+  onContentChecked,
   handleDownloadFolder,
   handleRename,
   handleRenameFolder,
@@ -198,7 +200,7 @@ export default function GridView({
         <div className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-4 mb-4">
           {sortedFolders.map((folder, index) => {
             const isSelected = selectedItems.some(i => i.type === 'folder' && i.item.id === folder.id);
-            const isCut = clipboard.some(i => i.type === 'folder' && i.item.id === folder.id);
+            const isCut = clipboard.some(i => i.operation === 'cut' && i.type === 'folder' && i.item.id === folder.id);
             return (
               <div
                 id={`grid-folder-item-${folder.id}`}
@@ -245,6 +247,7 @@ export default function GridView({
                         handleDownloadFolder={handleDownloadFolder}
                         handleRenameFolder={handleRenameFolder}
                         handleDeleteFolder={handleDeleteFolderItem}
+                        handleMakeCopy={handleMakeCopy}
                         handleCut={handleCut}
                         handleShare={handleShare}
                         handleToggleStar={handleToggleStar}
@@ -278,7 +281,7 @@ export default function GridView({
         <div className={`grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-4 ${sortedFolders.length > 0 ? 'mt-4' : ''}`}>
           {sortedFiles.map((file, index) => {
             const isSelected = selectedItems.some(i => i.type === 'file' && i.item.id === file.id);
-            const isCut = clipboard.some(i => i.type === 'file' && i.item.id === file.id);
+            const isCut = clipboard.some(i => i.operation === 'cut' && i.type === 'file' && i.item.id === file.id);
             return (
               <div
                 id={`grid-file-item-${file.id}`}
@@ -342,6 +345,7 @@ export default function GridView({
                   </div>
                 </div>
 
+                {file.content_status === 'missing' && <div className="px-3 pb-2"><ContentWarning file={file} onChecked={onContentChecked} /></div>}
                 <div className="h-[120px] bg-[#131314] mx-2 mb-2 rounded-[10px] flex items-center justify-center">
                   <FileIcon filename={file.filename} size={48} />
                 </div>

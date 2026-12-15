@@ -148,8 +148,11 @@ Whether you want to fix a bug, improve the user interface, implement one of the 
 4. **Run in Development Mode**:
    ```bash
    # In root folder
-   npm run tauri dev
+   npm run tauri:dev
    ```
+   For browser development, use `npm run dev`. Both commands start the backend
+   automatically and discover its available port. See [local startup and ports](docs/local-startup.md)
+   for configuration and running alongside other projects.
 5. **Create a branch**, commit your improvements, and submit a **Pull Request**!
 
 ---

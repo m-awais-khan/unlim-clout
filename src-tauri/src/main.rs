@@ -1,50 +1,145 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use tauri::WindowEvent;
-use tauri_plugin_shell::process::CommandChild;
-use tauri_plugin_shell::ShellExt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 
-#[allow(dead_code)]
-#[derive(Clone)]
-struct AppState {
-    child: Arc<Mutex<Option<CommandChild>>>,
-    child_pid: Arc<Mutex<Option<u32>>>,
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendRuntime {
+    api_base: String,
+    token: String,
 }
 
-fn kill_backend_processes(pid_opt: Option<u32>) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[derive(Clone, Default)]
+struct BackendState {
+    child: Arc<Mutex<Option<Child>>>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
+    error: Arc<Mutex<Option<String>>>,
+}
 
-        // 1. If we have the specific PID, kill the entire process tree (/T)
-        if let Some(pid) = pid_opt {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+impl BackendState {
+    fn stop(&self) {
+        // Taking the handle makes repeated exit events harmless. Never kill by
+        // executable name or by looking up the process occupying a port.
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            if matches!(child.try_wait(), Ok(None)) {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &child.id().to_string()])
+                        .creation_flags(0x08000000)
+                        .output();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
-
-        // 2. Kill any lingering PyInstaller bootloader or child worker by name
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/IM", "backend.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/IM", "backend-x86_64-pc-windows-msvc.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(pid) = pid_opt {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status();
+        if let Some(directory) = self.directory.lock().unwrap().take() {
+            // Only remove the uniquely created launcher's handshake files.
+            let _ = std::fs::remove_file(directory.join("runtime.json"));
+            let _ = std::fs::remove_file(directory.join("runtime.tmp"));
+            let _ = std::fs::remove_dir(directory);
         }
     }
+
+    fn start(&self, app: &tauri::App) -> Result<(), String> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("unlim-clout-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+        *self.directory.lock().unwrap() = Some(directory.clone());
+        let mut roots = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        if let Ok(resource) = app.path().resource_dir() {
+            roots.push(resource);
+        }
+        let names = if cfg!(windows) {
+            vec!["backend.exe", "backend-x86_64-pc-windows-msvc.exe"]
+        } else {
+            vec!["backend"]
+        };
+        for root in roots {
+            for folder in [root.clone(), root.join("bin")] {
+                for name in &names {
+                    let path = folder.join(name);
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let mut command = Command::new(path);
+                    command
+                        .args(["--host", "127.0.0.1", "--port", "0", "--runtime-file"])
+                        .arg(directory.join("runtime.json"));
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
+                    }
+                    match command.spawn() {
+                        Ok(child) => {
+                            *self.child.lock().unwrap() = Some(child);
+                            return Ok(());
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+        Err("Could not launch the bundled backend. Reinstall or rebuild Unlim Clout.".into())
+    }
+
+    fn wait_for_runtime(&self) -> Result<Option<BackendRuntime>, String> {
+        // Development's owning Node launcher supplies runtime through Vite.
+        if cfg!(debug_assertions) {
+            return Ok(None);
+        }
+        for _ in 0..600 {
+            if let Some(error) = self.error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let mut children = self.child.lock().unwrap();
+            let child = children.as_mut().ok_or("Backend is not running.")?;
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err("Backend exited during startup. Check backend.log.".into());
+            }
+            drop(children);
+            if let Some(directory) = self.directory.lock().unwrap().as_ref() {
+                if let Ok(data) = std::fs::read_to_string(directory.join("runtime.json")) {
+                    let runtime: BackendRuntime =
+                        serde_json::from_str(&data).map_err(|e| e.to_string())?;
+                    if !runtime.api_base.starts_with("http://127.0.0.1:")
+                        || runtime.token.len() < 32
+                    {
+                        return Err("Invalid backend startup handshake.".into());
+                    }
+                    return Ok(Some(runtime));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("Backend startup timed out. Check backend.log.".into())
+    }
+}
+
+#[tauri::command]
+async fn backend_runtime(
+    state: tauri::State<'_, BackendState>,
+) -> Result<Option<BackendRuntime>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.wait_for_runtime())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -52,173 +147,43 @@ fn open_browser_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("rundll32")
+        Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", &url])
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&url)
+        Command::new("xdg-open")
+            .arg(url)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
     }
+    Ok(())
 }
 
 fn main() {
-    let child_handle = Arc::new(Mutex::new(None));
-    let child_pid = Arc::new(Mutex::new(None));
-
-    let state = AppState {
-        child: Arc::clone(&child_handle),
-        child_pid: Arc::clone(&child_pid),
-    };
-
-    let cleanup_child = Arc::clone(&child_handle);
-    let cleanup_pid = Arc::clone(&child_pid);
-
-    let exit_child = Arc::clone(&child_handle);
-    let exit_pid = Arc::clone(&child_pid);
-
+    let state = BackendState::default();
+    let startup = state.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
-        .manage(state)
-        .invoke_handler(tauri::generate_handler![open_browser_url])
+        .manage(state.clone())
+        .invoke_handler(tauri::generate_handler![open_browser_url, backend_runtime])
         .setup(move |app| {
-            println!("[Tauri] Starting Unlim Clout application...");
-
-            // Terminate any lingering or orphaned backend process holding port 8000
-            kill_backend_processes(None);
-
-            let mut spawned = false;
-
-            // 1. Attempt standard Tauri sidecar launch
-            if let Ok(cmd) = app.shell().sidecar("backend") {
-                match cmd.spawn() {
-                    Ok((_rx, child)) => {
-                        let pid = child.pid();
-                        println!("[Tauri] Backend sidecar launched via Tauri shell with PID: {}", pid);
-                        if let Ok(mut lock) = child_handle.lock() {
-                            *lock = Some(child);
-                        }
-                        if let Ok(mut lock) = child_pid.lock() {
-                            *lock = Some(pid);
-                        }
-                        spawned = true;
-                    }
-                    Err(err) => {
-                        eprintln!("[Tauri] Standard sidecar spawn failed: {:?}", err);
-                    }
+            if !cfg!(debug_assertions) {
+                if let Err(error) = startup.start(app) {
+                    *startup.error.lock().unwrap() = Some(error);
                 }
             }
-
-            // 2. Fallback: Search known executable locations (for portable standalone exe)
-            if !spawned {
-                println!("[Tauri] Searching filesystem fallback paths for backend binary...");
-                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-
-                if let Ok(exe_path) = std::env::current_exe() {
-                    if let Some(exe_dir) = exe_path.parent() {
-                        candidates.push(exe_dir.join("backend.exe"));
-                        candidates.push(exe_dir.join("backend-x86_64-pc-windows-msvc.exe"));
-                        candidates.push(exe_dir.join("bin").join("backend.exe"));
-                        candidates.push(exe_dir.join("bin").join("backend-x86_64-pc-windows-msvc.exe"));
-                    }
-                }
-
-                if let Ok(appdata) = std::env::var("APPDATA") {
-                    let clout_bin = std::path::PathBuf::from(appdata).join("UnlimClout").join("bin");
-                    candidates.push(clout_bin.join("backend.exe"));
-                    candidates.push(clout_bin.join("backend-x86_64-pc-windows-msvc.exe"));
-                }
-
-                candidates.push(std::path::PathBuf::from(r"C:\Program Files\Unlim Clout\backend.exe"));
-                candidates.push(std::path::PathBuf::from(r"dist-desktop\backend.exe"));
-                candidates.push(std::path::PathBuf::from(r"src-tauri\bin\backend-x86_64-pc-windows-msvc.exe"));
-
-                for p in candidates {
-                    if p.exists() {
-                        println!("[Tauri] Found backend binary at {:?}, launching...", p);
-                        #[cfg(target_os = "windows")]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x08000000;
-                            match std::process::Command::new(&p)
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn()
-                            {
-                                Ok(child) => {
-                                    let pid = child.id();
-                                    println!("[Tauri] Fallback backend process spawned with PID: {}", pid);
-                                    if let Ok(mut lock) = child_pid.lock() {
-                                        *lock = Some(pid);
-                                    }
-                                    spawned = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    eprintln!("[Tauri] Failed to spawn fallback binary at {:?}: {:?}", p, e);
-                                }
-                            }
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        {
-                            if let Ok(child) = std::process::Command::new(&p).spawn() {
-                                let pid = child.id();
-                                if let Ok(mut lock) = child_pid.lock() {
-                                    *lock = Some(pid);
-                                }
-                                spawned = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !spawned {
-                eprintln!("[Tauri] CRITICAL: Could not find or launch backend server!");
-            }
-
             Ok(())
-        })
-        .on_window_event(move |_window, event| {
-            match event {
-                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                    let pid = cleanup_pid.lock().ok().and_then(|lock| *lock);
-                    if let Ok(mut child_opt) = cleanup_child.lock() {
-                        if let Some(child) = child_opt.take() {
-                            let _ = child.kill();
-                        }
-                    }
-                    kill_backend_processes(pid);
-                    println!("[Tauri] Backend processes killed on window close.");
-                }
-                _ => {}
-            }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-
-    app.run(move |_app_handle, event| {
-        match event {
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
-                let pid = exit_pid.lock().ok().and_then(|lock| *lock);
-                if let Ok(mut child_opt) = exit_child.lock() {
-                    if let Some(child) = child_opt.take() {
-                        let _ = child.kill();
-                    }
-                }
-                kill_backend_processes(pid);
-                println!("[Tauri] Backend processes killed on app exit.");
-            }
-            _ => {}
+    app.run(move |_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            state.stop();
         }
     });
 }

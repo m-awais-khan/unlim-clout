@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 import asyncio
+import secrets
 
 try:
     asyncio.get_running_loop()
@@ -27,9 +28,12 @@ from .database import engine, init_db, get_db
 from .models import Folder, File, FilePart
 from .telegram_utils import init_client
 from . import telegram_utils as tu
-from .telegram_utils import upload_file_to_telegram, download_file_from_telegram, delete_messages_from_telegram
+from .telegram_utils import upload_file_to_telegram, delete_messages_from_telegram
 from .drive_routes import drive_router, settings_router
 from . import bin_service as bin_service
+from . import copy_service
+from . import content_service
+from .replacement_routes import router as replacement_router
 
 
 # Ensure temporary directory exists
@@ -44,11 +48,14 @@ async def lifespan(app: FastAPI):
     yield
     # Shutdown
     try:
+        await _cancel_connection_attempt()
         await tu.disconnect_client()
     except Exception:
         pass
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(replacement_router)
+app.state.launch_token = ""
 
 # Setup CORS
 app.add_middleware(
@@ -61,6 +68,14 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_cache_control_header(request, call_next):
+    token = app.state.launch_token
+    if token and request.method != "OPTIONS":
+        supplied = request.headers.get("X-Unlim-Clout-Token", "")
+        # Native browser downloads cannot attach request headers.
+        if request.method == "GET" and request.url.path.startswith("/api/download/file/"):
+            supplied = supplied or request.query_params.get("launch_token", "")
+        if not secrets.compare_digest(supplied.encode(), token.encode()):
+            return JSONResponse({"detail": "This request does not belong to this Unlim Clout session."}, status_code=401)
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -92,6 +107,8 @@ app.include_router(settings_router)
 connection_status = "uninitialized"
 connection_error = None
 connection_task = None
+# A fresh MTProto session can take over 30 seconds through a VPN.
+TELEGRAM_CONNECT_TIMEOUT = 90.0
 
 def format_telegram_error(err: Exception) -> str:
     msg = str(err).lower()
@@ -112,24 +129,39 @@ async def _connect_telegram():
 
     try:
         async def do_connect():
-            if tu.app is None or not getattr(tu.app, "is_connected", False):
+            if tu.app is None or not getattr(tu.app, "is_initialized", False):
+                await tu.disconnect_client()
                 await tu.init_client()
                 await tu.app.start()
-                await tu.ensure_connection()
-        await asyncio.wait_for(do_connect(), timeout=15.0)
+            await tu.ensure_connection()
+        await asyncio.wait_for(do_connect(), timeout=TELEGRAM_CONNECT_TIMEOUT)
         connection_status = "connected"
         connection_error = None
         print("[SUCCESS] Bot is already connected and knows the Target Chat!")
     except asyncio.TimeoutError:
         await tu.disconnect_client()
         connection_status = "failed"
-        connection_error = "Connection timed out. Telegram servers are unreachable. Please check your network connection or VPN."
+        connection_error = "Telegram setup did not finish within 90 seconds. Check your connection or VPN, then retry."
         print("[ERROR] Telegram connection timed out.")
+    except asyncio.CancelledError:
+        await tu.disconnect_client()
+        raise
     except Exception as e:
         await tu.disconnect_client()
         connection_status = "failed"
         connection_error = format_telegram_error(e)
         print(f"[ERROR] Telegram connection failed: {e}")
+
+async def _cancel_connection_attempt():
+    global connection_task
+    task = connection_task
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    connection_task = None
 
 @app.get("/api/connection/status")
 def get_connection_status():
@@ -140,6 +172,8 @@ def get_connection_status():
 @app.post("/api/connection/start")
 async def start_connection():
     global connection_status, connection_task, connection_error
+    if connection_status == "restoring":
+        raise HTTPException(409, "Backup restore is finishing. Please try connecting again shortly.")
     if not tu.BOT_TOKEN or not tu.TARGET_CHAT_ID:
         connection_status = "unconfigured"
         connection_error = "Telegram credentials not configured. Please open Settings."
@@ -158,6 +192,7 @@ async def start_connection():
 async def disconnect_connection():
     global connection_status, connection_error
     try:
+        await _cancel_connection_attempt()
         await tu.disconnect_client()
     except Exception:
         pass
@@ -185,6 +220,7 @@ class FileResponseModel(BaseModel):
     folder_id: Optional[int] = None
     file_size: int
     created_at: Optional[datetime] = None
+    content_status: str = 'unknown'
     
     class Config:
         from_attributes = True
@@ -230,7 +266,7 @@ def get_folder_contents(folder_id: Optional[int] = None, db: Session = Depends(g
     bin_service.require_active_folder(db, folder_id)
     folders = db.query(Folder).filter(Folder.trashed_at.is_(None), Folder.parent_id == folder_id).all()
     files = db.query(File).filter(File.trashed_at.is_(None), File.folder_id == folder_id).all()
-    return {"folders": folders, "files": files}
+    return {"folders": folders, "files": content_service.describe_files(db, files)}
 
 
 @app.post("/api/upload")
@@ -353,8 +389,7 @@ async def upload_file(
             file_size=file_size
         )
         db.add(db_file)
-        db.commit()
-        db.refresh(db_file)
+        db.flush()
         
         # Save parts to DB
         for i, msg_id in enumerate(message_ids):
@@ -456,16 +491,46 @@ def cleanup_download(path: str, dl_id: str):
         del tu.active_downloads[dl_id]
 
 
+def _file_message_ids(db, file_id):
+    parts = db.query(FilePart).filter(FilePart.file_id == file_id).order_by(FilePart.part_number).all()
+    if not parts or [part.part_number for part in parts] != list(range(1, len(parts) + 1)):
+        raise HTTPException(409, 'The catalog has missing or invalid file parts. No download was started.')
+    return [part.telegram_message_id for part in parts]
+
+
+@app.post('/api/files/{file_id}/check-content')
+async def check_file_content(file_id: int, db: Session = Depends(get_db)):
+    # Also allow checking an individual file in Bin, without restoring it.
+    file = db.get(File, file_id)
+    if file is None:
+        raise HTTPException(404, 'File not found')
+    ids = _file_message_ids(db, file_id)
+    try:
+        await content_service.check_content(db, ids, file.file_size)
+    except tu.RemoteContentMissingError as exc:
+        return {'content_status': 'missing', 'message': str(exc)}
+    except tu.RemoteContentError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    return {'content_status': 'available', 'message': 'All file parts are available on Telegram.'}
+
+
+async def _prepare_download(message_ids, tmp_path, dl_id, total_size):
+    try:
+        await content_service.download_content(message_ids, tmp_path, download_id=dl_id, total_size=total_size)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        # The downloader exposes the error through progress. Observe the task's exception.
+        logger.warning('Download preparation failed for %s', dl_id)
+
+
 @app.post("/api/download/start/{file_id}")
 async def start_download(file_id: int, download_id: Optional[str] = None, db: Session = Depends(get_db)):
     db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
 
-    parts = db.query(FilePart).filter(FilePart.file_id == file_id).order_by(FilePart.part_number).all()
-    message_ids = [p.telegram_message_id for p in parts]
-    if not message_ids:
-        raise HTTPException(status_code=500, detail="File parts missing in database")
+    message_ids = _file_message_ids(db, file_id)
 
     dl_id = download_id or f"dl_{uuid.uuid4().hex}"
     tmp_dir = os.path.join(tempfile.gettempdir(), "unlim_clout_downloads")
@@ -487,12 +552,7 @@ async def start_download(file_id: int, download_id: Optional[str] = None, db: Se
 
     # Start download task asynchronously in background
     asyncio.create_task(
-        download_file_from_telegram(
-            message_ids=message_ids,
-            output_path=tmp_path,
-            download_id=dl_id,
-            total_size=db_file.file_size
-        )
+        _prepare_download(message_ids, tmp_path, dl_id, db_file.file_size)
     )
 
     return {
@@ -513,7 +573,8 @@ def get_download_progress(download_id: str):
             "current": info.get("current", 0),
             "total": info.get("total", 0),
             "filename": info.get("filename", ""),
-            "error": info.get("error")
+            "error": info.get("error"),
+            "error_code": info.get("error_code")
         }
     return {"status": "unknown", "percent": 100, "current": 0, "total": 0}
 
@@ -565,11 +626,7 @@ async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Ses
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
-    parts = db.query(FilePart).filter(FilePart.file_id == file_id).order_by(FilePart.part_number).all()
-    message_ids = [p.telegram_message_id for p in parts]
-    
-    if not message_ids:
-        raise HTTPException(status_code=500, detail="File parts missing in database")
+    message_ids = _file_message_ids(db, file_id)
         
     tmp_dir = os.path.join(tempfile.gettempdir(), "unlim_clout_downloads")
     os.makedirs(tmp_dir, exist_ok=True)
@@ -579,7 +636,7 @@ async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Ses
     legacy_id = f"legacy_{uuid.uuid4().hex}"
     tu.active_downloads[legacy_id] = {"file_id": file_id, "status": "downloading"}
     try:
-        await download_file_from_telegram(message_ids, tmp_path, total_size=db_file.file_size)
+        await content_service.download_content(message_ids, tmp_path, download_id=legacy_id, total_size=db_file.file_size)
         
         # Cleanup file after sending
         background_tasks.add_task(remove_file, tmp_path)
@@ -592,7 +649,7 @@ async def download_file(file_id: int, background_tasks: BackgroundTasks, db: Ses
     except Exception as e:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=getattr(e, 'status_code', 500), detail=str(e))
     finally:
         tu.active_downloads.pop(legacy_id, None)
 
@@ -620,10 +677,48 @@ async def restore_bin_item(kind: str, item_id: int, db: Session = Depends(get_db
         return bin_service.restore_item(db, kind, item_id)
 
 
+BIN_PURGE_TIMEOUT = 12.0
+
 @app.delete("/api/bin/{kind}/{item_id}")
-async def purge_bin_item(kind: str, item_id: int, db: Session = Depends(get_db)):
-    async with bin_service.bin_lock:
-        return await bin_service.permanently_delete(db, kind, item_id)
+async def purge_bin_item(kind: str, item_id: int, request: Request, db: Session = Depends(get_db)):
+    global connection_status, connection_error
+    async def purge():
+        async with bin_service.bin_lock:
+            return await bin_service.permanently_delete(db, kind, item_id)
+    task = asyncio.create_task(purge())
+    async def watch_disconnect():
+        while not task.done():
+            # This DELETE route has no body consumer. Waiting on receive works
+            # through BaseHTTPMiddleware, unlike is_disconnected's cancelled poll.
+            if (await request.receive())['type'] == 'http.disconnect':
+                task.cancel()
+                return
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        return await asyncio.wait_for(task, timeout=BIN_PURGE_TIMEOUT)
+    except asyncio.TimeoutError:
+        db.rollback()
+        if tu.app is None and tu.BOT_TOKEN and tu.TARGET_CHAT_ID:
+            connection_status = 'failed'
+            connection_error = 'Deletion stopped. Reconnect to Telegram before confirming again.'
+        raise HTTPException(504, "Deletion expired and was stopped. No automatic retry will run. Check Bin and confirm again after reconnecting; remote deletion may be uncertain if already sent.")
+    except asyncio.CancelledError:
+        db.rollback()
+        if tu.app is None and tu.BOT_TOKEN and tu.TARGET_CHAT_ID:
+            connection_status = 'failed'
+            connection_error = 'Deletion stopped. Reconnect to Telegram before confirming again.'
+        return JSONResponse(status_code=499, content={"detail": "Deletion request cancelled. No automatic retry will run."})
+    except HTTPException as exc:
+        if exc.status_code in (502, 503) and tu.app is None:
+            connection_status = 'failed'
+            connection_error = 'Telegram is unavailable. Reconnect before confirming deletion again.'
+        raise
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
 
 
 class RenameFolderRequest(BaseModel):
@@ -663,29 +758,43 @@ def rename_file(file_id: int, request: RenameFileRequest, db: Session = Depends(
     return {"id": db_file.id, "filename": db_file.filename}
 
 
+class CopyItemRequest(BaseModel):
+    new_folder_id: Optional[int] = None
+
+
 @app.post("/api/files/{file_id}/copy")
-def copy_file(file_id: int, db: Session = Depends(get_db)):
+async def copy_file(file_id: int, request: Optional[CopyItemRequest] = None, db: Session = Depends(get_db)):
+    # Serialize with permanent deletion so shared content cannot disappear
+    # between reading the original and committing the copy's references.
+    async with bin_service.bin_lock:
+        return _copy_file(file_id, request, db)
+
+
+def _copy_file(file_id: int, request: Optional[CopyItemRequest], db: Session):
     db_file = db.query(File).filter(File.trashed_at.is_(None), File.id == file_id).first()
     if not db_file:
         raise HTTPException(status_code=404, detail="File not found")
         
-    # Generate "Copy of <filename>"
-    base_name = f"Copy of {db_file.filename}"
-    candidate_name = base_name
+    # No body preserves the existing "Make a copy" action. An explicit null
+    # destination means root; a destination body is used by clipboard paste.
+    target_folder_id = db_file.folder_id if request is None else request.new_folder_id
+    bin_service.require_active_folder(db, target_folder_id)
+    candidate_name = db_file.filename
+    if request is None or target_folder_id == db_file.folder_id:
+        candidate_name = f"Copy of {db_file.filename}"
     counter = 1
-    while db.query(File).filter(File.trashed_at.is_(None), File.filename == candidate_name, File.folder_id == db_file.folder_id).first():
-        candidate_name = f"Copy ({counter}) of {db_file.filename}"
+    while db.query(File).filter(File.trashed_at.is_(None), File.filename == candidate_name, File.folder_id == target_folder_id).first():
+        candidate_name = f"Copy of {db_file.filename}" if counter == 1 else f"Copy ({counter - 1}) of {db_file.filename}"
         counter += 1
 
     new_file = File(
         filename=candidate_name,
-        folder_id=db_file.folder_id,
+        folder_id=target_folder_id,
         file_size=db_file.file_size,
         created_at=datetime.utcnow()
     )
     db.add(new_file)
-    db.commit()
-    db.refresh(new_file)
+    db.flush()
 
     # Copy FileParts if any
     parts = db.query(FilePart).filter(FilePart.file_id == file_id).all()
@@ -698,7 +807,15 @@ def copy_file(file_id: int, db: Session = Depends(get_db)):
         db.add(new_part)
     db.commit()
 
-    return {"id": new_file.id, "filename": new_file.filename}
+    return {"id": new_file.id, "filename": new_file.filename, "folder_id": new_file.folder_id}
+
+
+@app.post("/api/folders/{folder_id}/copy")
+async def copy_folder(folder_id: int, request: Optional[CopyItemRequest] = None, db: Session = Depends(get_db)):
+    async with bin_service.bin_lock:
+        return copy_service.copy_folder(
+            db, folder_id, request.new_folder_id if request else None, make_copy=request is None
+        )
 
 
 @app.put("/api/files/{file_id}/move")

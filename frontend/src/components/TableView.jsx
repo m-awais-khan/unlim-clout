@@ -11,6 +11,7 @@ import {
   Check
 } from 'lucide-react';
 import FileIcon from './FileIcon';
+import ContentWarning from './ContentWarning';
 import ItemActionMenu from './ItemActionMenu';
 import { formatSize, formatDate, formatDateTime } from '../utils/formatters';
 
@@ -35,6 +36,7 @@ export default function TableView({
   handleShare,
   downloading = false,
   handleDownload,
+  onContentChecked,
   handleDownloadFolder,
   handleRename,
   handleRenameFolder,
@@ -275,7 +277,7 @@ export default function TableView({
         <div className="flex flex-col">
           {sortedFolders.map((folder, index) => {
             const isSelected = selectedItems.some(i => i.type === 'folder' && i.item.id === folder.id);
-            const isCut = clipboard.some(i => i.type === 'folder' && i.item.id === folder.id);
+            const isCut = clipboard.some(i => i.operation === 'cut' && i.type === 'folder' && i.item.id === folder.id);
             return (
               <div
                 id={`folder-item-${folder.id}`}
@@ -371,6 +373,7 @@ export default function TableView({
                         handleDownloadFolder={handleDownloadFolder}
                         handleRenameFolder={handleRenameFolder}
                         handleDeleteFolder={handleDeleteFolderItem}
+                        handleMakeCopy={handleMakeCopy}
                         handleCut={handleCut}
                         handleShare={handleShare}
                         handleToggleStar={handleToggleStar}
@@ -390,7 +393,7 @@ export default function TableView({
 
           {sortedFiles.map((file, index) => {
             const isSelected = selectedItems.some(i => i.type === 'file' && i.item.id === file.id);
-            const isCut = clipboard.some(i => i.type === 'file' && i.item.id === file.id);
+            const isCut = clipboard.some(i => i.operation === 'cut' && i.type === 'file' && i.item.id === file.id);
             return (
               <div
                 id={`file-item-${file.id}`}
@@ -400,13 +403,16 @@ export default function TableView({
                 data-item-id={file.id}
                 onClick={(e) => handleItemClick(e, 'file', file, index)}
                 onContextMenu={(e) => onItemContextMenu && onItemContextMenu(e, 'file', file)}
-                className={`group grid grid-cols-[minmax(200px,_1fr)_200px_195px_88px] gap-4 items-center px-4 h-[47px] cursor-pointer transition-colors border-b border-[#444746] ${
+                className={`group grid grid-cols-[minmax(200px,_1fr)_200px_195px_88px] gap-4 items-center px-4 min-h-[47px] py-1 cursor-pointer transition-colors border-b border-[#444746] ${
                   isSelected ? 'bg-[#004A77] text-[#C2E7FF]' : 'hover:bg-[#202124]'
                 } ${isCut ? 'opacity-50' : ''}`}
               >
                 <div className="flex items-center gap-3 overflow-hidden pl-3">
                   <FileIcon filename={file.filename} size={20} />
-                  <span className={`truncate font-medium ${isSelected ? 'text-[#C2E7FF]' : 'text-[#E3E3E3]'}`}>{file.filename}</span>
+                  <div className="min-w-0">
+                    <span className={`block truncate font-medium ${isSelected ? 'text-[#C2E7FF]' : 'text-[#E3E3E3]'}`}>{file.filename}</span>
+                    <ContentWarning file={file} onChecked={onContentChecked} />
+                  </div>
                 </div>
                 <div className="text-sm text-[#C4C7C5]" title={formatDateTime(file.created_at)}>
                   {formatDate(file.created_at)}

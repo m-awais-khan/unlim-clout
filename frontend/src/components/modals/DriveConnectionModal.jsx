@@ -199,12 +199,12 @@ export default function DriveConnectionModal({
 
       if (!workerReady) {
         setStep1Status('action_needed');
-        setStep1Message('Worker container is not responding on port 8001. Please make sure Docker Desktop is running.');
+        setStep1Message('The Drive worker is not responding. Please make sure Docker Desktop is running.');
         return; // STOP! Never proceed to Step 2 if worker is not ready
       }
 
       setStep1Status('done');
-      setStep1Message('Docker worker container is active and healthy on :8001');
+      setStep1Message('Docker worker container is active and ready');
     } catch (err) {
       setStep1Status('action_needed');
       setStep1Message('Could not connect to Docker service. Ensure Docker Desktop is running.');

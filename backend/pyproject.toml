@@ -1,8 +1,7 @@
 [project]
 name = "unlim-clout"
-version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+version = "0.1.1"
+description = "Unlimited Cloud Storage Powered by Telegram"
 authors = [
     { name = "Awais Khan", email = "468awaiskhan2003@gmail.com" }
 ]
